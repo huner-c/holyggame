@@ -239,6 +239,9 @@
     const startBtn = document.getElementById("startBtn");
     const flipBtn = document.getElementById("flipBtn");
 
+    const DEBOUNCE_FRAMES = 3;
+    const HAND_LOST_GRACE_MS = 150;
+
     let handLandmarker = null;
     let activeStream = null;
     let facingMode = "user";
@@ -246,12 +249,17 @@
     let lastVideoTime = -1;
     let lastDetectTs = 0;
     let wasPinching = false;
+    let confirmedGesture = "NONE";
+    let candidateGesture = "NONE";
+    let candidateCount = 0;
+    let lastHandSeenAt = 0;
 
     let frameCounter = 0;
     let fpsWindowStart = performance.now();
     let currentFps = 0;
 
-    let inFlight = false;
+    let ws = null;
+    let reconnectTimer = null;
     let lastNoHandSentAt = 0;
     let unityOk = false;
 
@@ -268,7 +276,7 @@
     function setUnityStatus(ok) {
       unityOk = ok;
       unityDot.className = ok ? "dot ok" : "dot err";
-      unityText.textContent = ok ? "Unity OK" : "Unity Bekleniyor";
+      unityText.textContent = ok ? "Unity WS OK" : "Unity Bekleniyor";
     }
 
     async function requestWakeLock() {
@@ -330,9 +338,9 @@
           audio: false,
           video: {
             facingMode: { ideal: facingMode },
-            width: { ideal: 640 },
-            height: { ideal: 480 },
-            frameRate: { ideal: 30, max: 60 }
+            width: { ideal: 480 },
+            height: { ideal: 360 },
+            frameRate: { ideal: 60 }
           }
         });
 
@@ -382,16 +390,60 @@
 
       const pinchStrength = Math.max(0, Math.min(1, (0.55 - pinchRatio) / (0.55 - 0.18)));
 
-      let gesture = "OPEN";
+      let rawGesture = "OPEN";
       if (wasPinching) {
-        gesture = "PINCH";
+        rawGesture = "PINCH";
       } else if (!idxExt && !midExt && !ringExt && !pinkyExt) {
-        gesture = "FIST";
+        rawGesture = "FIST";
       } else if (idxExt && !midExt && !ringExt) {
-        gesture = "POINT";
+        rawGesture = "POINT";
       }
 
-      return { gesture, pinchStrength };
+      return { gesture: debounceGesture(rawGesture), pinchStrength };
+    }
+
+    function debounceGesture(rawGesture) {
+      if (rawGesture === "PINCH") {
+        confirmedGesture = "PINCH";
+        candidateGesture = "PINCH";
+        candidateCount = 0;
+        return confirmedGesture;
+      }
+
+      if (confirmedGesture === "PINCH") {
+        // Release pinch immediately once pinchRatio passes exit hysteresis (0.50).
+        confirmedGesture = rawGesture;
+        candidateGesture = rawGesture;
+        candidateCount = 0;
+        return confirmedGesture;
+      }
+
+      if (confirmedGesture === "NONE") {
+        confirmedGesture = rawGesture;
+        candidateGesture = rawGesture;
+        candidateCount = 0;
+        return confirmedGesture;
+      }
+
+      if (rawGesture === confirmedGesture) {
+        candidateGesture = rawGesture;
+        candidateCount = 0;
+        return confirmedGesture;
+      }
+
+      if (rawGesture === candidateGesture) {
+        candidateCount++;
+      } else {
+        candidateGesture = rawGesture;
+        candidateCount = 1;
+      }
+
+      if (candidateCount >= DEBOUNCE_FRAMES) {
+        confirmedGesture = rawGesture;
+        candidateCount = 0;
+      }
+
+      return confirmedGesture;
     }
 
     function drawHand(lm, gesture) {
@@ -438,23 +490,49 @@
       }
     }
 
-    function postHandPacket(payload) {
-      if (inFlight) return;
-      inFlight = true;
-      fetch("/hand", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      })
-        .then((res) => {
-          setUnityStatus(res.ok);
-        })
-        .catch(() => {
+    function scheduleReconnect() {
+      if (reconnectTimer) return;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connectWebSocket();
+      }, 1000);
+    }
+
+    function connectWebSocket() {
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
+
+      const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+      const wsUrl = `${wsProto}//${location.host}/ws`;
+
+      try {
+        ws = new WebSocket(wsUrl);
+        ws.onopen = () => {
+          setUnityStatus(true);
+        };
+        ws.onclose = () => {
           setUnityStatus(false);
-        })
-        .finally(() => {
-          inFlight = false;
-        });
+          scheduleReconnect();
+        };
+        ws.onerror = () => {
+          setUnityStatus(false);
+          try {
+            ws.close();
+          } catch (_) {
+            // Ignore close errors.
+          }
+        };
+      } catch (_) {
+        setUnityStatus(false);
+        scheduleReconnect();
+      }
+    }
+
+    function sendHandPacket(payload) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      if (ws.bufferedAmount > 4096) return;
+      ws.send(JSON.stringify(payload));
     }
 
     function updateHud(gesture) {
@@ -498,6 +576,7 @@
       ctx.clearRect(0, 0, canvas.width, canvas.height);
 
       if (results.landmarks && results.landmarks.length > 0) {
+        lastHandSeenAt = now;
         const lm = results.landmarks[0];
         const aspect = video.videoWidth / Math.max(1, video.videoHeight);
         const { gesture, pinchStrength } = classifyGesture(lm, aspect);
@@ -505,32 +584,50 @@
         drawHand(lm, gesture);
         updateHud(gesture);
 
+        const round4 = (n) => Math.round(n * 10000) / 10000;
         const mirrorX = facingMode === "user";
         const flatLandmarks = new Array(63);
         for (let i = 0; i < 21; i++) {
-          flatLandmarks[i * 3 + 0] = mirrorX ? (1.0 - lm[i].x) : lm[i].x;
-          flatLandmarks[i * 3 + 1] = lm[i].y;
-          flatLandmarks[i * 3 + 2] = lm[i].z;
+          flatLandmarks[i * 3 + 0] = round4(mirrorX ? (1.0 - lm[i].x) : lm[i].x);
+          flatLandmarks[i * 3 + 1] = round4(lm[i].y);
+          flatLandmarks[i * 3 + 2] = round4(lm[i].z);
         }
 
-        postHandPacket({
+        const wlm = results.worldLandmarks && results.worldLandmarks.length > 0 ? results.worldLandmarks[0] : null;
+        const flatWorldLandmarks = wlm ? new Array(63) : [];
+        if (wlm) {
+          for (let i = 0; i < 21; i++) {
+            flatWorldLandmarks[i * 3 + 0] = round4(mirrorX ? -wlm[i].x : wlm[i].x);
+            flatWorldLandmarks[i * 3 + 1] = round4(wlm[i].y);
+            flatWorldLandmarks[i * 3 + 2] = round4(wlm[i].z);
+          }
+        }
+
+        sendHandPacket({
           detected: true,
           gesture,
           pinchStrength: Number(pinchStrength.toFixed(3)),
           fps: currentFps,
-          landmarks: flatLandmarks
+          landmarks: flatLandmarks,
+          worldLandmarks: flatWorldLandmarks
         });
       } else {
-        wasPinching = false;
-        updateHud("NONE");
-        if (now - lastNoHandSentAt >= 100) {
+        if (now - lastHandSeenAt > HAND_LOST_GRACE_MS) {
+          wasPinching = false;
+          confirmedGesture = "NONE";
+          candidateGesture = "NONE";
+          candidateCount = 0;
+          updateHud("NONE");
+        }
+        if (now - lastNoHandSentAt >= 50) {
           lastNoHandSentAt = now;
-          postHandPacket({
+          sendHandPacket({
             detected: false,
             gesture: "NONE",
             pinchStrength: 0,
             fps: currentFps,
-            landmarks: []
+            landmarks: [],
+            worldLandmarks: []
           });
         }
       }
@@ -545,18 +642,7 @@
       startCamera();
     });
 
-    async function pingUnity() {
-      if (inFlight) return;
-      try {
-        const res = await fetch("/ping", { cache: "no-store" });
-        setUnityStatus(res.ok);
-      } catch {
-        setUnityStatus(false);
-      }
-    }
-
-    setInterval(pingUnity, 2000);
-    pingUnity();
+    connectWebSocket();
 
     (async () => {
       try {

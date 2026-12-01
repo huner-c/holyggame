@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using UnityEngine;
 
 namespace HandMagicTest
@@ -57,8 +58,8 @@ namespace HandMagicTest
 
         public void ResetArena()
         {
-            SliceableObject[] existing = FindObjectsByType<SliceableObject>();
-            for (int i = 0; i < existing.Length; i++)
+            var existing = new List<SliceableObject>(SliceableObject.ActiveInstances);
+            for (int i = 0; i < existing.Count; i++)
             {
                 if (existing[i] != null)
                 {

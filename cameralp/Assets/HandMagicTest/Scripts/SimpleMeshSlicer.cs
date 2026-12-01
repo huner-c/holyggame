@@ -4,8 +4,56 @@ using UnityEngine;
 
 namespace HandMagicTest
 {
+    public class DelayedSlideImpulse : MonoBehaviour
+    {
+        private Rigidbody _rb;
+        private float _remaining;
+        private Vector3 _slideDir;
+        private Vector3 _outwardNormal;
+        private float _slideSpeed;
+        private float _torqueStrength;
+
+        public void Initialize(
+            Rigidbody rb,
+            float delaySeconds,
+            Vector3 slideDir,
+            Vector3 outwardNormal,
+            float slideSpeed,
+            float torqueStrength)
+        {
+            _rb = rb;
+            _remaining = Mathf.Max(0f, delaySeconds);
+            _slideDir = slideDir.sqrMagnitude > 1e-5f ? slideDir.normalized : Vector3.right;
+            _outwardNormal = outwardNormal.sqrMagnitude > 1e-5f ? outwardNormal.normalized : Vector3.up;
+            _slideSpeed = slideSpeed;
+            _torqueStrength = torqueStrength;
+        }
+
+        private void Update()
+        {
+            _remaining -= Time.unscaledDeltaTime;
+            if (_remaining > 0f) return;
+
+            if (_rb != null)
+            {
+                _rb.isKinematic = false;
+                transform.position += _outwardNormal * 0.025f;
+                Vector3 velocity = _slideDir * _slideSpeed + _outwardNormal * 0.35f;
+                _rb.AddForce(velocity, ForceMode.VelocityChange);
+
+                Vector3 torqueAxis = Vector3.Cross(_outwardNormal, _slideDir);
+                if (torqueAxis.sqrMagnitude < 1e-4f) torqueAxis = Vector3.right;
+                _rb.AddTorque(torqueAxis.normalized * _torqueStrength, ForceMode.VelocityChange);
+            }
+
+            Destroy(this);
+        }
+    }
+
     public static class SimpleMeshSlicer
     {
+        private static PhysicsMaterial _lowFrictionMaterial;
+
         private struct VertexData
         {
             public Vector3 Position;
@@ -78,7 +126,12 @@ namespace HandMagicTest
             }
         }
 
-        public static bool Slice(GameObject target, Vector3 worldPlanePoint, Vector3 worldPlaneNormal, Material cutCapMaterial)
+        public static bool Slice(
+            GameObject target,
+            Vector3 worldPlanePoint,
+            Vector3 worldPlaneNormal,
+            Material cutCapMaterial,
+            Vector3 worldSlashDir = default)
         {
             if (target == null) return false;
 
@@ -192,12 +245,73 @@ namespace HandMagicTest
             int nextDepth = sliceable != null ? sliceable.sliceDepth + 1 : 1;
             int maxDepth = sliceable != null ? sliceable.maxSliceDepth : 4;
 
+            Rigidbody origRb = target.GetComponent<Rigidbody>();
+            bool wasKinematic = origRb != null && origRb.isKinematic;
+            bool isFloating = target.TryGetComponent<FloatingTarget>(out _);
+            bool keepBottomAnchored = wasKinematic && !isFloating;
+
+            Vector3 posWorldCenter = target.transform.TransformPoint(posMesh.bounds.center);
+            Vector3 negWorldCenter = target.transform.TransformPoint(negMesh.bounds.center);
+            bool posIsTop = posWorldCenter.y >= negWorldCenter.y;
+
             Vector3 normalizedWorldNormal = worldPlaneNormal.normalized;
-            SpawnHalf(target, posMesh, posMats, nextDepth, maxDepth, normalizedWorldNormal);
-            SpawnHalf(target, negMesh, negMats, nextDepth, maxDepth, -normalizedWorldNormal);
+            Vector3 slideDir = ComputePlaneSlideDirection(normalizedWorldNormal, worldSlashDir);
+
+            SpawnHalf(
+                target,
+                posMesh,
+                posMats,
+                nextDepth,
+                maxDepth,
+                normalizedWorldNormal,
+                slideDir,
+                keepBottomAnchored,
+                posIsTop);
+
+            SpawnHalf(
+                target,
+                negMesh,
+                negMats,
+                nextDepth,
+                maxDepth,
+                -normalizedWorldNormal,
+                slideDir,
+                keepBottomAnchored,
+                !posIsTop);
 
             UnityEngine.Object.Destroy(target);
             return true;
+        }
+
+        private static Vector3 ComputePlaneSlideDirection(Vector3 planeNormal, Vector3 worldSlashDir)
+        {
+            Vector3 slashProj = worldSlashDir.sqrMagnitude > 1e-5f
+                ? Vector3.ProjectOnPlane(worldSlashDir, planeNormal)
+                : Vector3.zero;
+            Vector3 downProj = Vector3.ProjectOnPlane(Vector3.down, planeNormal);
+
+            Vector3 combined = Vector3.zero;
+            if (slashProj.sqrMagnitude > 1e-5f) combined += slashProj.normalized * 0.75f;
+            if (downProj.sqrMagnitude > 1e-5f) combined += downProj.normalized * 0.25f;
+            if (combined.sqrMagnitude < 1e-5f) combined = Vector3.ProjectOnPlane(Vector3.right, planeNormal);
+            if (combined.sqrMagnitude < 1e-5f) combined = Vector3.forward;
+
+            return combined.normalized;
+        }
+
+        private static PhysicsMaterial GetLowFrictionMaterial()
+        {
+            if (_lowFrictionMaterial == null)
+            {
+                _lowFrictionMaterial = new PhysicsMaterial("SliceLowFriction")
+                {
+                    dynamicFriction = 0.08f,
+                    staticFriction = 0.08f,
+                    bounciness = 0.05f,
+                    frictionCombine = PhysicsMaterialCombine.Minimum
+                };
+            }
+            return _lowFrictionMaterial;
         }
 
         private static VertexData MakeVertex(int idx, Vector3[] verts, Vector3[] normals, Vector2[] uvs, bool hasNormals, bool hasUvs)
@@ -292,7 +406,34 @@ namespace HandMagicTest
             }
             center /= (segments.Count * 2f);
 
-            var cVert = new VertexData { Position = center, Normal = capNormal, Uv = new Vector2(0.5f, 0.5f) };
+            Vector3 n = capNormal.sqrMagnitude > 1e-6f ? capNormal.normalized : Vector3.up;
+            Vector3 refAxis = Mathf.Abs(Vector3.Dot(n, Vector3.up)) < 0.9f ? Vector3.up : Vector3.right;
+            Vector3 tangent = Vector3.Cross(refAxis, n).normalized;
+            Vector3 bitangent = Vector3.Cross(n, tangent).normalized;
+
+            float minU = 0f, maxU = 0f, minV = 0f, maxV = 0f;
+            for (int i = 0; i < segments.Count; i++)
+            {
+                Vector3 da = segments[i].a - center;
+                float ua = Vector3.Dot(da, tangent);
+                float va = Vector3.Dot(da, bitangent);
+                if (ua < minU) minU = ua;
+                if (ua > maxU) maxU = ua;
+                if (va < minV) minV = va;
+                if (va > maxV) maxV = va;
+
+                Vector3 db = segments[i].b - center;
+                float ub = Vector3.Dot(db, tangent);
+                float vb = Vector3.Dot(db, bitangent);
+                if (ub < minU) minU = ub;
+                if (ub > maxU) maxU = ub;
+                if (vb < minV) minV = vb;
+                if (vb > maxV) maxV = vb;
+            }
+
+            float uvScale = Mathf.Max(maxU - minU, maxV - minV, 1e-4f);
+            Vector2 centerUv = ProjectPlanarUv(center, center, tangent, bitangent, minU, minV, uvScale);
+            var cVert = new VertexData { Position = center, Normal = n, Uv = centerUv };
 
             for (int i = 0; i < segments.Count; i++)
             {
@@ -302,15 +443,30 @@ namespace HandMagicTest
                 Vector3 cross = Vector3.Cross(p1 - center, p2 - center);
                 if (cross.sqrMagnitude < 1e-10f) continue;
 
-                if (Vector3.Dot(cross, capNormal) < 0f)
+                if (Vector3.Dot(cross, n) < 0f)
                 {
                     (p1, p2) = (p2, p1);
                 }
 
-                var v1 = new VertexData { Position = p1, Normal = capNormal, Uv = new Vector2(0f, 0f) };
-                var v2 = new VertexData { Position = p2, Normal = capNormal, Uv = new Vector2(1f, 0f) };
+                var v1 = new VertexData { Position = p1, Normal = n, Uv = ProjectPlanarUv(p1, center, tangent, bitangent, minU, minV, uvScale) };
+                var v2 = new VertexData { Position = p2, Normal = n, Uv = ProjectPlanarUv(p2, center, tangent, bitangent, minU, minV, uvScale) };
                 builder.AddTriangle(capSubmesh, cVert, v1, v2);
             }
+        }
+
+        private static Vector2 ProjectPlanarUv(
+            Vector3 point,
+            Vector3 center,
+            Vector3 tangent,
+            Vector3 bitangent,
+            float minU,
+            float minV,
+            float uvScale)
+        {
+            Vector3 delta = point - center;
+            float u = (Vector3.Dot(delta, tangent) - minU) / uvScale;
+            float v = (Vector3.Dot(delta, bitangent) - minV) / uvScale;
+            return new Vector2(u, v);
         }
 
         private static Material[] BuildMaterialsForBuilder(MeshBuilder builder, Material[] origMaterials, Material capMaterial, int capSubmeshIndex)
@@ -341,13 +497,15 @@ namespace HandMagicTest
             Material[] materials,
             int sliceDepth,
             int maxSliceDepth,
-            Vector3 pushDirection)
+            Vector3 outwardNormal,
+            Vector3 slideDir,
+            bool keepBottomAnchored,
+            bool isTop)
         {
             var half = new GameObject(mesh.name);
             half.layer = original.layer;
             half.transform.SetPositionAndRotation(original.transform.position, original.transform.rotation);
             half.transform.localScale = original.transform.localScale;
-            half.transform.position += pushDirection * 0.04f;
 
             var mf = half.AddComponent<MeshFilter>();
             mf.sharedMesh = mesh;
@@ -355,28 +513,48 @@ namespace HandMagicTest
             var mr = half.AddComponent<MeshRenderer>();
             mr.sharedMaterials = materials;
 
+            PhysicsMaterial lowFriction = GetLowFrictionMaterial();
             try
             {
                 var mc = half.AddComponent<MeshCollider>();
                 mc.sharedMesh = mesh;
                 mc.convex = true;
+                mc.sharedMaterial = lowFriction;
             }
             catch
             {
                 var bc = half.AddComponent<BoxCollider>();
                 bc.center = mesh.bounds.center;
                 bc.size = Vector3.Max(mesh.bounds.size, Vector3.one * 0.05f);
+                bc.sharedMaterial = lowFriction;
             }
 
             var rb = half.AddComponent<Rigidbody>();
             rb.mass = Mathf.Clamp(mesh.bounds.size.x * mesh.bounds.size.y * mesh.bounds.size.z * 2f, 0.5f, 30f);
-            rb.isKinematic = false;
-            rb.AddForce(pushDirection * 2.4f + Vector3.up * 1.4f, ForceMode.Impulse);
-            rb.AddTorque(UnityEngine.Random.onUnitSphere * 1.6f, ForceMode.Impulse);
+
+            if (keepBottomAnchored)
+            {
+                // Keep grounded bottom half stationary; delay top half release so it glides smoothly along the cut plane.
+                rb.isKinematic = true;
+                if (isTop)
+                {
+                    var delayed = half.AddComponent<DelayedSlideImpulse>();
+                    delayed.Initialize(rb, 0.15f, slideDir, outwardNormal, 2.3f, 0.35f);
+                }
+            }
+            else
+            {
+                half.transform.position += outwardNormal * 0.03f;
+                rb.isKinematic = false;
+                rb.AddForce(slideDir * 2.2f + outwardNormal * 1.4f + Vector3.up * 0.8f, ForceMode.VelocityChange);
+                rb.AddTorque(UnityEngine.Random.onUnitSphere * 0.45f, ForceMode.VelocityChange);
+            }
 
             var sliceable = half.AddComponent<SliceableObject>();
             sliceable.sliceDepth = sliceDepth;
             sliceable.maxSliceDepth = maxSliceDepth;
+            sliceable.SetOwnedProceduralMesh(mesh);
+            sliceable.RefreshCachedComponents();
         }
     }
 }
