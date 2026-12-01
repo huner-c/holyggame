@@ -14,6 +14,7 @@ namespace HandMagicTest
     public class HandPacket
     {
         public bool detected;
+        public int handedness;
         public string gesture;
         public float pinchStrength;
         public float fps;
@@ -21,26 +22,65 @@ namespace HandMagicTest
         public float[] worldLandmarks;
     }
 
+    [Serializable]
+    public class HandFrame
+    {
+        public HandPacket[] hands;
+        public int handCount;
+        public float fps;
+        public uint sequence;
+        public string sourceName;
+    }
+
     public class HandTrackingServer : MonoBehaviour
     {
         private const string WebSocketGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
         private const int MaxWebSocketPayloadBytes = 1048576;
 
+        private const int UdpHeaderBytes = 13;
+        private const int UdpHandBytes = 510;
+        private const int UdpFloatArrayBytes = 63 * sizeof(float);
+        private const int UdpMaxHands = 2;
+        private const double UdpPriorityWindowSeconds = 0.5;
+        private const double ConnectionTimeoutSeconds = 2.5;
+
+        private const string TransportUdp = "UDP (Laptop)";
+        private const string TransportWebSocket = "WebSocket";
+        private const string TransportHttp = "HTTP";
+        private const string TransportNone = "None";
+
+        private static readonly string[] GestureIdToName = { "NONE", "OPEN", "POINT", "PINCH", "FIST" };
+
         [SerializeField] private int port = 8765;
+        [SerializeField] private int udpPort = 8766;
 
         private TcpListener _listener;
         private Thread _acceptThread;
+        private UdpClient _udpClient;
+        private Thread _udpThread;
         private volatile bool _running;
         private string _webHtmlPath;
 
+        private readonly byte[] _udpRecvBuffer = new byte[2048];
+        private HandFrame[] _udpFrames;
+        private HandFrame[] _legacyFrames;
+
         private readonly object _packetLock = new object();
+        private int _udpReadIndex;
+        private DateTime _lastUdpPacketUtc = DateTime.MinValue;
+        private uint _lastUdpSequence;
+        private bool _hasUdpSequence;
+
+        private int _legacyReadIndex;
         private HandPacket _latestPacket;
         private DateTime _lastPacketUtc = DateTime.MinValue;
+        private string _lastLegacyTransport = TransportHttp;
 
         private readonly object _wsClientsLock = new object();
         private readonly List<TcpClient> _activeWsClients = new List<TcpClient>();
 
         public int Port => port;
+        public int UdpPort => udpPort;
 
         public bool IsWebSocketActive
         {
@@ -53,39 +93,202 @@ namespace HandMagicTest
             }
         }
 
-        public bool IsConnected
+        public bool IsUdpActive
         {
             get
             {
                 lock (_packetLock)
                 {
-                    if (_lastPacketUtc == DateTime.MinValue) return false;
-                    return (DateTime.UtcNow - _lastPacketUtc).TotalSeconds < 2.5;
+                    if (_lastUdpPacketUtc == DateTime.MinValue) return false;
+                    return (DateTime.UtcNow - _lastUdpPacketUtc).TotalSeconds <= UdpPriorityWindowSeconds;
                 }
+            }
+        }
+
+        public bool IsConnected
+        {
+            get
+            {
+                DateTime utcNow = DateTime.UtcNow;
+                lock (_packetLock)
+                {
+                    bool udpOk = _lastUdpPacketUtc != DateTime.MinValue &&
+                                 (utcNow - _lastUdpPacketUtc).TotalSeconds < ConnectionTimeoutSeconds;
+                    bool legacyOk = _lastPacketUtc != DateTime.MinValue &&
+                                    (utcNow - _lastPacketUtc).TotalSeconds < ConnectionTimeoutSeconds;
+                    return udpOk || legacyOk;
+                }
+            }
+        }
+
+        public string ActiveTransportLabel
+        {
+            get
+            {
+                bool wsActive = IsWebSocketActive;
+                DateTime utcNow = DateTime.UtcNow;
+
+                lock (_packetLock)
+                {
+                    bool hasUdp = _lastUdpPacketUtc != DateTime.MinValue;
+                    double udpAge = hasUdp ? (utcNow - _lastUdpPacketUtc).TotalSeconds : double.MaxValue;
+                    if (hasUdp && udpAge <= UdpPriorityWindowSeconds)
+                    {
+                        return TransportUdp;
+                    }
+
+                    bool hasLegacy = _lastPacketUtc != DateTime.MinValue;
+                    double legacyAge = hasLegacy ? (utcNow - _lastPacketUtc).TotalSeconds : double.MaxValue;
+                    if (hasLegacy && legacyAge < ConnectionTimeoutSeconds && (!hasUdp || legacyAge <= udpAge))
+                    {
+                        return _lastLegacyTransport;
+                    }
+
+                    if (wsActive)
+                    {
+                        return TransportWebSocket;
+                    }
+
+                    if (hasUdp && udpAge < ConnectionTimeoutSeconds)
+                    {
+                        return TransportUdp;
+                    }
+
+                    return TransportNone;
+                }
+            }
+        }
+
+        public bool TryGetLatestFrame(out HandFrame frame, out float ageSeconds)
+        {
+            DateTime utcNow = DateTime.UtcNow;
+            lock (_packetLock)
+            {
+                bool hasUdp = _lastUdpPacketUtc != DateTime.MinValue;
+                double udpAge = hasUdp ? (utcNow - _lastUdpPacketUtc).TotalSeconds : double.MaxValue;
+
+                bool hasLegacy = _latestPacket != null && _lastPacketUtc != DateTime.MinValue;
+                double legacyAge = hasLegacy ? (utcNow - _lastPacketUtc).TotalSeconds : double.MaxValue;
+
+                if (hasUdp && udpAge <= UdpPriorityWindowSeconds)
+                {
+                    frame = _udpFrames[_udpReadIndex];
+                    ageSeconds = (float)udpAge;
+                    return true;
+                }
+
+                if (hasLegacy && (!hasUdp || legacyAge <= udpAge || udpAge > UdpPriorityWindowSeconds))
+                {
+                    frame = _legacyFrames[_legacyReadIndex];
+                    ageSeconds = (float)legacyAge;
+                    return true;
+                }
+
+                if (hasUdp)
+                {
+                    frame = _udpFrames[_udpReadIndex];
+                    ageSeconds = (float)udpAge;
+                    return true;
+                }
+
+                frame = null;
+                ageSeconds = float.MaxValue;
+                return false;
             }
         }
 
         public bool TryGetLatest(out HandPacket packet, out float ageSeconds)
         {
+            DateTime utcNow = DateTime.UtcNow;
             lock (_packetLock)
             {
-                if (_latestPacket == null || _lastPacketUtc == DateTime.MinValue)
+                bool hasUdp = _lastUdpPacketUtc != DateTime.MinValue;
+                double udpAge = hasUdp ? (utcNow - _lastUdpPacketUtc).TotalSeconds : double.MaxValue;
+
+                bool hasLegacy = _latestPacket != null && _lastPacketUtc != DateTime.MinValue;
+                double legacyAge = hasLegacy ? (utcNow - _lastPacketUtc).TotalSeconds : double.MaxValue;
+
+                if (hasUdp && udpAge <= UdpPriorityWindowSeconds)
                 {
-                    packet = null;
-                    ageSeconds = float.MaxValue;
-                    return false;
+                    packet = _udpFrames[_udpReadIndex].hands[0];
+                    ageSeconds = (float)udpAge;
+                    return true;
                 }
 
-                packet = _latestPacket;
-                ageSeconds = (float)(DateTime.UtcNow - _lastPacketUtc).TotalSeconds;
-                return true;
+                if (hasLegacy)
+                {
+                    packet = _latestPacket;
+                    ageSeconds = (float)legacyAge;
+                    return true;
+                }
+
+                if (hasUdp)
+                {
+                    packet = _udpFrames[_udpReadIndex].hands[0];
+                    ageSeconds = (float)udpAge;
+                    return true;
+                }
+
+                packet = null;
+                ageSeconds = float.MaxValue;
+                return false;
             }
         }
 
         private void Awake()
         {
             _webHtmlPath = Path.Combine(Application.dataPath, "HandMagicTest", "Web", "hand_tracker.html");
+            EnsureBuffersInitialized();
             StartServer();
+        }
+
+        private void EnsureBuffersInitialized()
+        {
+            if (_udpFrames == null)
+            {
+                _udpFrames = new[]
+                {
+                    CreatePreallocatedFrame(TransportUdp),
+                    CreatePreallocatedFrame(TransportUdp)
+                };
+            }
+
+            if (_legacyFrames == null)
+            {
+                _legacyFrames = new[]
+                {
+                    CreatePreallocatedFrame(TransportHttp),
+                    CreatePreallocatedFrame(TransportHttp)
+                };
+            }
+        }
+
+        private static HandFrame CreatePreallocatedFrame(string sourceName)
+        {
+            var frame = new HandFrame
+            {
+                hands = new HandPacket[UdpMaxHands],
+                handCount = 0,
+                fps = 0f,
+                sequence = 0u,
+                sourceName = sourceName
+            };
+
+            for (int i = 0; i < UdpMaxHands; i++)
+            {
+                frame.hands[i] = new HandPacket
+                {
+                    detected = false,
+                    handedness = 0,
+                    gesture = "NONE",
+                    pinchStrength = 0f,
+                    fps = 0f,
+                    landmarks = new float[63],
+                    worldLandmarks = new float[63]
+                };
+            }
+
+            return frame;
         }
 
         private void OnDestroy()
@@ -102,6 +305,14 @@ namespace HandMagicTest
         {
             if (_running) return;
 
+            EnsureBuffersInitialized();
+            _running = true;
+            StartTcpListener();
+            StartUdpListener();
+        }
+
+        private void StartTcpListener()
+        {
             try
             {
                 try
@@ -114,7 +325,6 @@ namespace HandMagicTest
                 }
                 _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
                 _listener.Start();
-                _running = true;
 
                 _acceptThread = new Thread(AcceptLoop)
                 {
@@ -127,7 +337,34 @@ namespace HandMagicTest
             }
             catch (Exception ex)
             {
-                Debug.LogError($"[HandMagic] Sunucu baslatilamadi (port {port}): {ex.Message}");
+                Debug.LogError($"[HandMagic] TCP sunucu baslatilamadi (port {port}): {ex.Message}");
+            }
+        }
+
+        private void StartUdpListener()
+        {
+            try
+            {
+                _udpClient = new UdpClient(AddressFamily.InterNetwork)
+                {
+                    ExclusiveAddressUse = false
+                };
+                _udpClient.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                _udpClient.Client.ReceiveBufferSize = 65536;
+                _udpClient.Client.Bind(new IPEndPoint(IPAddress.Any, udpPort));
+
+                _udpThread = new Thread(UdpReceiveLoop)
+                {
+                    IsBackground = true,
+                    Name = "HandTrackingServerUdp"
+                };
+                _udpThread.Start();
+
+                Debug.Log($"[HandMagic] UDP binary dinlemede: udp://127.0.0.1:{udpPort} (HM02)");
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError($"[HandMagic] UDP dinleyici baslatilamadi (port {udpPort}): {ex.Message}");
             }
         }
 
@@ -144,6 +381,17 @@ namespace HandMagicTest
             }
             _listener = null;
 
+            try
+            {
+                _udpClient?.Close();
+                _udpClient?.Dispose();
+            }
+            catch
+            {
+                // Ignore UDP close exceptions during shutdown.
+            }
+            _udpClient = null;
+
             lock (_wsClientsLock)
             {
                 for (int i = 0; i < _activeWsClients.Count; i++)
@@ -158,6 +406,123 @@ namespace HandMagicTest
                     }
                 }
                 _activeWsClients.Clear();
+            }
+        }
+
+        private void UdpReceiveLoop()
+        {
+            while (_running)
+            {
+                UdpClient udp = _udpClient;
+                if (udp == null) break;
+
+                try
+                {
+                    int bytesRead = udp.Client.Receive(_udpRecvBuffer);
+                    if (bytesRead > 0)
+                    {
+                        TryParseAndStoreUdpPacket(_udpRecvBuffer, bytesRead);
+                    }
+                }
+                catch (SocketException ex)
+                {
+                    if (!_running) break;
+                    if (ex.SocketErrorCode == SocketError.ConnectionReset ||
+                        ex.SocketErrorCode == SocketError.Interrupted)
+                    {
+                        continue;
+                    }
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    if (_running)
+                    {
+                        Debug.LogWarning($"[HandMagic] UDP okuma hatasi: {ex.Message}");
+                    }
+                }
+            }
+        }
+
+        private void TryParseAndStoreUdpPacket(byte[] buffer, int bytesRead)
+        {
+            if (bytesRead < UdpHeaderBytes) return;
+
+            if (buffer[0] != (byte)'H' ||
+                buffer[1] != (byte)'M' ||
+                buffer[2] != (byte)'0' ||
+                buffer[3] != (byte)'2')
+            {
+                return;
+            }
+
+            uint sequence = BitConverter.ToUInt32(buffer, 4);
+            float fps = BitConverter.ToSingle(buffer, 8);
+            int handCount = buffer[12];
+            if (handCount > UdpMaxHands) return;
+            if (bytesRead < UdpHeaderBytes + handCount * UdpHandBytes) return;
+
+            int currentReadIndex;
+            DateTime utcNow = DateTime.UtcNow;
+
+            lock (_packetLock)
+            {
+                if (_hasUdpSequence &&
+                    (utcNow - _lastUdpPacketUtc).TotalSeconds < UdpPriorityWindowSeconds &&
+                    sequence != _lastUdpSequence &&
+                    unchecked((int)(sequence - _lastUdpSequence)) < 0 &&
+                    unchecked(_lastUdpSequence - sequence) < 1000u)
+                {
+                    return;
+                }
+                currentReadIndex = _udpReadIndex;
+            }
+
+            int writeIndex = 1 - currentReadIndex;
+            HandFrame targetFrame = _udpFrames[writeIndex];
+            targetFrame.handCount = handCount;
+            targetFrame.fps = fps;
+            targetFrame.sequence = sequence;
+            targetFrame.sourceName = TransportUdp;
+
+            for (int i = 0; i < UdpMaxHands; i++)
+            {
+                HandPacket slot = targetFrame.hands[i];
+                if (i < handCount)
+                {
+                    int offset = UdpHeaderBytes + i * UdpHandBytes;
+                    byte handedness = buffer[offset];
+                    byte gestureId = buffer[offset + 1];
+                    float pinchStrength = BitConverter.ToSingle(buffer, offset + 2);
+
+                    slot.detected = true;
+                    slot.handedness = handedness == 1 ? 1 : 0;
+                    slot.gesture = gestureId < GestureIdToName.Length ? GestureIdToName[gestureId] : "NONE";
+                    slot.pinchStrength = pinchStrength;
+                    slot.fps = fps;
+
+                    Buffer.BlockCopy(buffer, offset + 6, slot.landmarks, 0, UdpFloatArrayBytes);
+                    Buffer.BlockCopy(buffer, offset + 6 + UdpFloatArrayBytes, slot.worldLandmarks, 0, UdpFloatArrayBytes);
+                }
+                else
+                {
+                    slot.detected = false;
+                    slot.handedness = 0;
+                    slot.gesture = "NONE";
+                    slot.pinchStrength = 0f;
+                    slot.fps = fps;
+                }
+            }
+
+            lock (_packetLock)
+            {
+                _udpReadIndex = writeIndex;
+                _lastUdpPacketUtc = DateTime.UtcNow;
+                _lastUdpSequence = sequence;
+                _hasUdpSequence = true;
             }
         }
 
@@ -249,7 +614,7 @@ namespace HandMagicTest
 
                     if (method == "POST" && path == "/hand")
                     {
-                        StorePacketJson(body);
+                        StorePacketJson(body, TransportHttp);
                         SendResponse(stream, 200, "OK", "application/json; charset=utf-8", Encoding.UTF8.GetBytes("{\"ok\":true}"));
                         return;
                     }
@@ -408,7 +773,7 @@ namespace HandMagicTest
                                 loggedFirstFrame = true;
                                 Debug.Log($"[HandMagic] WS ilk paket alindi (len={json.Length}).");
                             }
-                            StorePacketJson(json);
+                            StorePacketJson(json, TransportWebSocket);
                         }
                     }
                 }
@@ -430,7 +795,7 @@ namespace HandMagicTest
             }
         }
 
-        private void StorePacketJson(string json)
+        private void StorePacketJson(string json, string transportName)
         {
             if (string.IsNullOrEmpty(json)) return;
 
@@ -443,6 +808,22 @@ namespace HandMagicTest
                     {
                         _latestPacket = parsed;
                         _lastPacketUtc = DateTime.UtcNow;
+                        _lastLegacyTransport = transportName;
+
+                        if (_legacyFrames != null)
+                        {
+                            int writeIndex = 1 - _legacyReadIndex;
+                            HandFrame legacyFrame = _legacyFrames[writeIndex];
+                            legacyFrame.hands[0] = parsed;
+                            legacyFrame.hands[1].detected = false;
+                            legacyFrame.hands[1].gesture = "NONE";
+                            legacyFrame.hands[1].pinchStrength = 0f;
+                            legacyFrame.handCount = parsed.detected ? 1 : 0;
+                            legacyFrame.fps = parsed.fps;
+                            legacyFrame.sequence++;
+                            legacyFrame.sourceName = transportName;
+                            _legacyReadIndex = writeIndex;
+                        }
                     }
                 }
             }

@@ -27,6 +27,9 @@ namespace HandMagicTest
             new[] { 0, 17 }
         };
 
+        private const int MaxHands = 2;
+        private const float HandPlaneDepth = 3.1f;
+
         private static readonly Color CyanColor = new Color(0.22f, 0.74f, 0.97f);
         private static readonly Color GoldColor = new Color(0.98f, 0.80f, 0.08f);
         private static readonly Color PinchColor = new Color(1.00f, 0.94f, 0.55f);
@@ -37,11 +40,15 @@ namespace HandMagicTest
         private static readonly int BaseColorId = Shader.PropertyToID("_BaseColor");
 
         [Header("One-Euro Filter")]
-        [SerializeField] private float jointMinCutoff = 1.5f;
+        [SerializeField] private float jointMinCutoff = 1.8f;
         [SerializeField] private float jointBeta = 0.08f;
-        [SerializeField] private float cursorMinCutoff = 1.2f;
-        [SerializeField] private float cursorBeta = 0.15f;
+        [SerializeField] private float cursorMinCutoff = 2.0f;
+        [SerializeField] private float cursorBeta = 0.12f;
         [SerializeField] private float dCutoff = 1.0f;
+
+        [Header("Latency Compensation (Velocity Extrapolation)")]
+        [SerializeField, Range(0f, 0.05f)] private float extrapolationSeconds = 0.015f;
+        [SerializeField, Range(0f, 0.15f)] private float maxExtrapolationDistance = 0.04f;
 
         [Header("Gesture Stability & Grace Window")]
         [SerializeField] private float handLostGraceSeconds = 0.15f;
@@ -59,22 +66,11 @@ namespace HandMagicTest
         private HandMagicArenaBuilder _arenaBuilder;
         private Camera _cam;
 
-        private Transform _handRoot;
-        private readonly Transform[] _joints = new Transform[21];
-        private readonly Renderer[] _jointRenderers = new Renderer[21];
-        private readonly float[] _jointBaseScales = new float[21];
-        private readonly Transform[] _bones = new Transform[21];
-        private readonly Renderer[] _boneRenderers = new Renderer[21];
-        private readonly float[] _boneLengths = new float[21];
-        private readonly Vector3[] _smoothedJointWorld = new Vector3[21];
-        private readonly OneEuroFilter3[] _jointFilters = new OneEuroFilter3[21];
-        private OneEuroFilter2 _pinchVpFilter;
-        private OneEuroFilter2 _palmVpFilter;
+        private readonly VisualHandRig[] _handRigs = new VisualHandRig[MaxHands];
+        private readonly HandPacket[] _frameSlotPackets = new HandPacket[MaxHands];
+        private int _primaryRigIndex;
 
-        private Transform _fingerSpark;
         private LineRenderer _slashLine;
-        private Material _handJointMat;
-        private Material _handBoneMat;
         private Material _cutCapMaterial;
         private Material _particleMaterial;
         private Material _slashAimMat;
@@ -86,17 +82,6 @@ namespace HandMagicTest
         private Texture2D _sparkTexture;
         private Volume _impactVolume;
         private VolumeProfile _impactProfile;
-
-        private Color _currentHandColor = CyanColor;
-
-        private bool _hasValidPose;
-        private float _lostTimer;
-        private float _handVisibility;
-
-        private HandPacket _lastProcessedPacket;
-        private string _confirmedGesture = "NONE";
-        private string _candidateGesture = "NONE";
-        private int _candidateCount;
 
         private HandFlowState _flowState = HandFlowState.None;
         private float _releaseFlashTimer;
@@ -117,10 +102,47 @@ namespace HandMagicTest
         private Vector3 _camBaseLocalPos;
         private int _sliceCount;
         private string _lastStatusText = "NONE";
-        private float _phoneFps;
+        private float _trackerFps;
+        private int _detectedHandCount;
+        private bool _hasReceivedAnyPacket;
+        private float _lastPacketLatencyMs;
 
         private readonly List<ImpactSlashVfx> _activeImpactVfx = new List<ImpactSlashVfx>();
         private readonly List<SliceableObject> _sliceCandidateBuffer = new List<SliceableObject>(32);
+
+        private class VisualHandRig
+        {
+            public Transform Root;
+            public readonly Transform[] Joints = new Transform[21];
+            public readonly Renderer[] JointRenderers = new Renderer[21];
+            public readonly float[] JointBaseScales = new float[21];
+            public readonly Transform[] Bones = new Transform[21];
+            public readonly Renderer[] BoneRenderers = new Renderer[21];
+            public readonly float[] BoneLengths = new float[21];
+            public readonly Vector3[] SmoothedJointWorld = new Vector3[21];
+            public readonly OneEuroFilter3[] JointFilters = new OneEuroFilter3[21];
+            public OneEuroFilter2 PinchVpFilter;
+            public OneEuroFilter2 PalmVpFilter;
+
+            public Transform FingerSpark;
+            public Material JointMat;
+            public Material BoneMat;
+            public Color CurrentHandColor = CyanColor;
+
+            public bool HasValidPose;
+            public float LostTimer;
+            public float Visibility;
+
+            public HandPacket LastProcessedPacket;
+            public uint LastProcessedSequence;
+            public string ConfirmedGesture = "NONE";
+            public string CandidateGesture = "NONE";
+            public int CandidateCount;
+
+            public Vector2 LatestPinchVp;
+            public Vector2 LatestPalmVp;
+            public bool IsLiveThisFrame;
+        }
 
         private class ImpactSlashVfx
         {
@@ -165,8 +187,7 @@ namespace HandMagicTest
             _impactRuneMat = CreateUrpAdditiveMaterial(HdrRuneColor, _runeTexture);
             _vfxMpb = new MaterialPropertyBlock();
 
-            InitFilters();
-            BuildVisualHand();
+            BuildVisualHands();
             BuildSlashEffects();
             BuildImpactPostVolume();
         }
@@ -179,8 +200,13 @@ namespace HandMagicTest
         private void OnDestroy()
         {
             RestoreTimeScale();
-            if (_handJointMat != null) Destroy(_handJointMat);
-            if (_handBoneMat != null) Destroy(_handBoneMat);
+            for (int i = 0; i < _handRigs.Length; i++)
+            {
+                VisualHandRig rig = _handRigs[i];
+                if (rig == null) continue;
+                if (rig.JointMat != null) Destroy(rig.JointMat);
+                if (rig.BoneMat != null) Destroy(rig.BoneMat);
+            }
             if (_cutCapMaterial != null) Destroy(_cutCapMaterial);
             if (_particleMaterial != null) Destroy(_particleMaterial);
             if (_slashAimMat != null) Destroy(_slashAimMat);
@@ -202,34 +228,40 @@ namespace HandMagicTest
             }
         }
 
-        private void InitFilters()
+        private void InitRigFilters(VisualHandRig rig)
         {
             for (int i = 0; i < 21; i++)
             {
-                _jointFilters[i] = new OneEuroFilter3(jointMinCutoff, jointBeta, dCutoff);
+                rig.JointFilters[i] = new OneEuroFilter3(jointMinCutoff, jointBeta, dCutoff);
             }
-            _pinchVpFilter = new OneEuroFilter2(cursorMinCutoff, cursorBeta, dCutoff);
-            _palmVpFilter = new OneEuroFilter2(cursorMinCutoff, cursorBeta, dCutoff);
+            rig.PinchVpFilter = new OneEuroFilter2(cursorMinCutoff, cursorBeta, dCutoff);
+            rig.PalmVpFilter = new OneEuroFilter2(cursorMinCutoff, cursorBeta, dCutoff);
         }
 
         private void UpdateFilterParameters()
         {
-            for (int i = 0; i < 21; i++)
+            for (int r = 0; r < _handRigs.Length; r++)
             {
-                _jointFilters[i].UpdateParams(jointMinCutoff, jointBeta, dCutoff);
+                VisualHandRig rig = _handRigs[r];
+                if (rig == null) continue;
+                for (int i = 0; i < 21; i++)
+                {
+                    rig.JointFilters[i]?.UpdateParams(jointMinCutoff, jointBeta, dCutoff);
+                }
+                rig.PinchVpFilter?.UpdateParams(cursorMinCutoff, cursorBeta, dCutoff);
+                rig.PalmVpFilter?.UpdateParams(cursorMinCutoff, cursorBeta, dCutoff);
             }
-            _pinchVpFilter.UpdateParams(cursorMinCutoff, cursorBeta, dCutoff);
-            _palmVpFilter.UpdateParams(cursorMinCutoff, cursorBeta, dCutoff);
         }
 
-        private void ResetFilters()
+        private static void ResetRigFilters(VisualHandRig rig)
         {
+            if (rig == null) return;
             for (int i = 0; i < 21; i++)
             {
-                _jointFilters[i]?.Reset();
+                rig.JointFilters[i]?.Reset();
             }
-            _pinchVpFilter?.Reset();
-            _palmVpFilter?.Reset();
+            rig.PinchVpFilter?.Reset();
+            rig.PalmVpFilter?.Reset();
         }
 
         public static Material CreateUrpLitMaterial(Color baseColor, float smoothness = 0.4f, float emissionIntensity = 0f)
@@ -333,58 +365,70 @@ namespace HandMagicTest
             _impactVolume.profile = _impactProfile;
         }
 
-        private void BuildVisualHand()
+        private void BuildVisualHands()
         {
-            _handRoot = new GameObject("Virtual3DHand").transform;
-            _handRoot.SetParent(transform, false);
+            for (int i = 0; i < MaxHands; i++)
+            {
+                _handRigs[i] = CreateVisualHandRig(i);
+            }
+        }
 
-            _handJointMat = CreateUrpLitMaterial(CyanColor, 0.7f, 1.6f);
-            _handBoneMat = CreateUrpLitMaterial(CyanColor, 0.5f, 0.9f);
-            ConfigureUrpTransparent(_handJointMat);
-            ConfigureUrpTransparent(_handBoneMat);
+        private VisualHandRig CreateVisualHandRig(int rigIndex)
+        {
+            var rig = new VisualHandRig();
+            InitRigFilters(rig);
+
+            rig.Root = new GameObject($"Virtual3DHand_{rigIndex}").transform;
+            rig.Root.SetParent(transform, false);
+
+            rig.JointMat = CreateUrpLitMaterial(CyanColor, 0.7f, 1.6f);
+            rig.BoneMat = CreateUrpLitMaterial(CyanColor, 0.5f, 0.9f);
+            ConfigureUrpTransparent(rig.JointMat);
+            ConfigureUrpTransparent(rig.BoneMat);
 
             for (int i = 0; i < 21; i++)
             {
                 GameObject sphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
                 sphere.name = $"Joint_{i}";
-                sphere.transform.SetParent(_handRoot, false);
+                sphere.transform.SetParent(rig.Root, false);
                 Destroy(sphere.GetComponent<Collider>());
 
                 bool isTip = i == 4 || i == 8 || i == 12 || i == 16 || i == 20;
                 float baseScale = isTip ? 0.085f : 0.062f;
-                _jointBaseScales[i] = baseScale;
+                rig.JointBaseScales[i] = baseScale;
                 sphere.transform.localScale = Vector3.one * baseScale;
 
                 Renderer rend = sphere.GetComponent<Renderer>();
-                rend.sharedMaterial = _handJointMat;
+                rend.sharedMaterial = rig.JointMat;
 
-                _joints[i] = sphere.transform;
-                _jointRenderers[i] = rend;
+                rig.Joints[i] = sphere.transform;
+                rig.JointRenderers[i] = rend;
             }
 
             for (int i = 0; i < HandConnections.Length; i++)
             {
                 GameObject cyl = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
                 cyl.name = $"Bone_{i}";
-                cyl.transform.SetParent(_handRoot, false);
+                cyl.transform.SetParent(rig.Root, false);
                 Destroy(cyl.GetComponent<Collider>());
 
                 Renderer rend = cyl.GetComponent<Renderer>();
-                rend.sharedMaterial = _handBoneMat;
+                rend.sharedMaterial = rig.BoneMat;
 
-                _bones[i] = cyl.transform;
-                _boneRenderers[i] = rend;
+                rig.Bones[i] = cyl.transform;
+                rig.BoneRenderers[i] = rend;
             }
 
-            _fingerSpark = GameObject.CreatePrimitive(PrimitiveType.Sphere).transform;
-            _fingerSpark.name = "FingerSpark";
-            _fingerSpark.SetParent(_handRoot, false);
-            Destroy(_fingerSpark.GetComponent<Collider>());
-            _fingerSpark.localScale = Vector3.one * 0.14f;
-            _fingerSpark.GetComponent<Renderer>().sharedMaterial = _fingerSparkMat;
-            _fingerSpark.gameObject.SetActive(false);
+            rig.FingerSpark = GameObject.CreatePrimitive(PrimitiveType.Sphere).transform;
+            rig.FingerSpark.name = "FingerSpark";
+            rig.FingerSpark.SetParent(rig.Root, false);
+            Destroy(rig.FingerSpark.GetComponent<Collider>());
+            rig.FingerSpark.localScale = Vector3.one * 0.14f;
+            rig.FingerSpark.GetComponent<Renderer>().sharedMaterial = _fingerSparkMat;
+            rig.FingerSpark.gameObject.SetActive(false);
 
-            _handRoot.gameObject.SetActive(false);
+            rig.Root.gameObject.SetActive(false);
+            return rig;
         }
 
         private void BuildSlashEffects()
@@ -581,126 +625,108 @@ namespace HandMagicTest
         {
             if (_server == null || _cam == null) return;
 
-            bool hasPacket = _server.TryGetLatest(out HandPacket pkt, out float ageSeconds);
-            bool liveDetected = hasPacket && ageSeconds < 0.75f && pkt != null && pkt.detected && pkt.landmarks != null && pkt.landmarks.Length >= 63;
+            bool hasFrame = _server.TryGetLatestFrame(out HandFrame frame, out float ageSeconds);
+            _hasReceivedAnyPacket = hasFrame;
+            _lastPacketLatencyMs = hasFrame ? Mathf.Max(0f, ageSeconds * 1000f) : 0f;
+            _trackerFps = hasFrame && frame != null ? frame.fps : 0f;
 
-            if (!liveDetected)
+            _frameSlotPackets[0] = null;
+            _frameSlotPackets[1] = null;
+
+            int liveHandCount = 0;
+            if (hasFrame && ageSeconds < 0.75f && frame != null && frame.hands != null)
             {
-                _phoneFps = hasPacket && pkt != null ? pkt.fps : 0f;
-
-                if (!_hasValidPose)
+                int count = Mathf.Min(frame.handCount, frame.hands.Length);
+                for (int i = 0; i < count; i++)
                 {
-                    _lastStatusText = hasPacket && ageSeconds < 2.0f ? "NONE" : "DISCONNECTED";
-                    _handRoot.gameObject.SetActive(false);
-                    _fingerSpark.gameObject.SetActive(false);
+                    HandPacket pkt = frame.hands[i];
+                    if (pkt == null || !pkt.detected || pkt.landmarks == null || pkt.landmarks.Length < 63)
+                    {
+                        continue;
+                    }
+
+                    int slot = pkt.handedness == 1 ? 1 : 0;
+                    if (_frameSlotPackets[slot] != null)
+                    {
+                        slot = 1 - slot;
+                    }
+
+                    _frameSlotPackets[slot] = pkt;
+                    liveHandCount++;
+                }
+            }
+
+            _detectedHandCount = liveHandCount;
+            UpdateFilterParameters();
+
+            uint frameSequence = frame != null ? frame.sequence : 0u;
+            for (int slot = 0; slot < MaxHands; slot++)
+            {
+                VisualHandRig rig = _handRigs[slot];
+                if (rig == null) continue;
+
+                HandPacket slotPacket = _frameSlotPackets[slot];
+                if (slotPacket != null)
+                {
+                    UpdateLiveRig(rig, slotPacket, frameSequence, unscaledDt);
+                }
+                else
+                {
+                    UpdateMissingRig(rig, unscaledDt);
+                }
+            }
+
+            if (_isPinchDragging && _handRigs[_primaryRigIndex] != null && _handRigs[_primaryRigIndex].HasValidPose)
+            {
+                // Keep driving the active pinch drag on the same hand until released or grace expires.
+            }
+            else if (_frameSlotPackets[_primaryRigIndex] != null)
+            {
+                // Current primary hand is still active.
+            }
+            else if (_frameSlotPackets[1] != null)
+            {
+                _primaryRigIndex = 1;
+            }
+            else if (_frameSlotPackets[0] != null)
+            {
+                _primaryRigIndex = 0;
+            }
+
+            VisualHandRig primary = _handRigs[_primaryRigIndex];
+            if (primary == null || !primary.IsLiveThisFrame)
+            {
+                if (primary == null || !primary.HasValidPose)
+                {
+                    _lastStatusText = hasFrame && ageSeconds < 2.0f ? "NONE" : "DISCONNECTED";
                     if (!_isMouseDragging) _slashLine.enabled = false;
                     _flowState = _releaseFlashTimer > 0f ? HandFlowState.ReleaseCut : HandFlowState.None;
                     return;
                 }
 
-                _lostTimer += unscaledDt;
-                if (_lostTimer <= handLostGraceSeconds)
+                if (primary.LostTimer <= handLostGraceSeconds)
                 {
-                    // Grace window (<150ms): preserve pose and any active PINCH drag without triggering a false cut.
-                    _handVisibility = 1f;
-                    ApplyHandVisualState(_currentHandColor, 1f);
+                    // Grace window (<150ms): preserve active PINCH drag without triggering a false cut.
                     return;
                 }
 
-                // Grace window expired: cancel active drag without cutting and smoothly fade out the 3D hand.
                 if (_isPinchDragging)
                 {
                     _isPinchDragging = false;
                     if (!_isMouseDragging) _slashLine.enabled = false;
                 }
 
-                _fingerSpark.gameObject.SetActive(false);
-                _confirmedGesture = "NONE";
-                _candidateGesture = "NONE";
-                _candidateCount = 0;
                 _prevGesture = "NONE";
                 _flowState = _releaseFlashTimer > 0f ? HandFlowState.ReleaseCut : HandFlowState.None;
-                _lastStatusText = hasPacket && ageSeconds < 2.0f ? "NONE" : "DISCONNECTED";
-
-                _handVisibility = Mathf.MoveTowards(
-                    _handVisibility,
-                    0f,
-                    unscaledDt / Mathf.Max(0.05f, handFadeOutSeconds));
-                ApplyHandVisualState(_currentHandColor, _handVisibility);
-
-                if (_handVisibility <= 0.001f)
-                {
-                    _handRoot.gameObject.SetActive(false);
-                    _hasValidPose = false;
-                    ResetFilters();
-                }
+                _lastStatusText = hasFrame && ageSeconds < 2.0f ? "NONE" : "DISCONNECTED";
                 return;
             }
 
-            _lostTimer = 0f;
-            _hasValidPose = true;
-            _handRoot.gameObject.SetActive(true);
-            _handVisibility = Mathf.MoveTowards(_handVisibility, 1f, unscaledDt * 12f);
-
-            bool isNewPacket = !ReferenceEquals(pkt, _lastProcessedPacket);
-            _lastProcessedPacket = pkt;
-
-            _phoneFps = pkt.fps;
-            string rawGesture = string.IsNullOrEmpty(pkt.gesture) ? "OPEN" : pkt.gesture;
-            string gesture = ResolveDebouncedGesture(rawGesture, isNewPacket);
+            string gesture = primary.ConfirmedGesture;
             _lastStatusText = gesture;
 
-            UpdateFilterParameters();
-
-            for (int i = 0; i < 21; i++)
-            {
-                float nx = pkt.landmarks[i * 3 + 0];
-                float ny = pkt.landmarks[i * 3 + 1];
-                float nz = pkt.landmarks[i * 3 + 2];
-
-                float vpX = 0.5f + (nx - 0.5f) * 1.15f;
-                float vpY = 0.5f + ((1f - ny) - 0.5f) * 1.15f;
-                float depth = Mathf.Clamp(3.1f + nz * 3.0f, 1.8f, 4.5f);
-
-                Vector3 targetWorld = _cam.ViewportToWorldPoint(new Vector3(vpX, vpY, depth));
-                _smoothedJointWorld[i] = _jointFilters[i].Filter(targetWorld, unscaledDt);
-
-                _joints[i].position = _smoothedJointWorld[i];
-            }
-
-            for (int i = 0; i < HandConnections.Length; i++)
-            {
-                Vector3 a = _smoothedJointWorld[HandConnections[i][0]];
-                Vector3 b = _smoothedJointWorld[HandConnections[i][1]];
-                Vector3 diff = b - a;
-                float len = diff.magnitude;
-
-                Transform bone = _bones[i];
-                bone.position = (a + b) * 0.5f;
-                if (len > 0.0001f)
-                {
-                    bone.up = diff / len;
-                }
-                _boneLengths[i] = len;
-            }
-
-            _currentHandColor = gesture switch
-            {
-                "POINT" => GoldColor,
-                "PINCH" => PinchColor,
-                "FIST" => FistColor,
-                _ => CyanColor
-            };
-            ApplyHandVisualState(_currentHandColor, _handVisibility);
-
-            Vector2 rawPinchVp = LandmarkToViewport(
-                (pkt.landmarks[4 * 3] + pkt.landmarks[8 * 3]) * 0.5f,
-                (pkt.landmarks[4 * 3 + 1] + pkt.landmarks[8 * 3 + 1]) * 0.5f);
-
-            Vector2 rawPalmVp = LandmarkToViewport(pkt.landmarks[9 * 3], pkt.landmarks[9 * 3 + 1]);
-
-            Vector2 pinchVp = _pinchVpFilter.Filter(rawPinchVp, unscaledDt);
-            Vector2 palmVp = _palmVpFilter.Filter(rawPalmVp, unscaledDt);
+            Vector2 pinchVp = primary.LatestPinchVp;
+            Vector2 palmVp = primary.LatestPalmVp;
 
             bool canPinch = !requirePointBeforePinch ||
                             _flowState == HandFlowState.PointReady ||
@@ -749,15 +775,13 @@ namespace HandMagicTest
                 }
             }
 
-            _fingerSpark.gameObject.SetActive(gesture == "POINT" || _isPinchDragging);
-            if (_fingerSpark.gameObject.activeSelf)
-            {
-                _fingerSpark.position = _isPinchDragging
-                    ? (_smoothedJointWorld[4] + _smoothedJointWorld[8]) * 0.5f
-                    : _smoothedJointWorld[8];
+            UpdateRigFingerSpark(primary, gesture == "POINT" || _isPinchDragging, _isPinchDragging);
 
-                float pulse = _isPinchDragging ? 0.16f : 0.13f + 0.03f * Mathf.Sin(Time.unscaledTime * 9f);
-                _fingerSpark.localScale = Vector3.one * pulse;
+            VisualHandRig secondary = _handRigs[1 - _primaryRigIndex];
+            if (secondary != null && secondary.IsLiveThisFrame)
+            {
+                string secGesture = secondary.ConfirmedGesture;
+                UpdateRigFingerSpark(secondary, secGesture == "POINT" || secGesture == "PINCH", secGesture == "PINCH");
             }
 
             if (gesture == "FIST")
@@ -773,60 +797,210 @@ namespace HandMagicTest
             _prevGesture = gesture;
         }
 
-        private string ResolveDebouncedGesture(string rawGesture, bool isNewPacket)
+        private void UpdateLiveRig(VisualHandRig rig, HandPacket pkt, uint frameSequence, float unscaledDt)
+        {
+            rig.IsLiveThisFrame = true;
+            rig.LostTimer = 0f;
+            rig.HasValidPose = true;
+            rig.Root.gameObject.SetActive(true);
+            rig.Visibility = Mathf.MoveTowards(rig.Visibility, 1f, unscaledDt * 12f);
+
+            bool isNewPacket = frameSequence != rig.LastProcessedSequence || !ReferenceEquals(pkt, rig.LastProcessedPacket);
+            rig.LastProcessedSequence = frameSequence;
+            rig.LastProcessedPacket = pkt;
+
+            string rawGesture = string.IsNullOrEmpty(pkt.gesture) ? "OPEN" : pkt.gesture;
+            string gesture = ResolveDebouncedGesture(rig, rawGesture, isNewPacket);
+
+            bool applyExtrapolation = extrapolationSeconds > 0f && maxExtrapolationDistance > 0f;
+
+            for (int i = 0; i < 21; i++)
+            {
+                float nx = pkt.landmarks[i * 3 + 0];
+                float ny = pkt.landmarks[i * 3 + 1];
+                float nz = pkt.landmarks[i * 3 + 2];
+
+                float vpX = 0.5f + (nx - 0.5f) * 1.15f;
+                float vpY = 0.5f + ((1f - ny) - 0.5f) * 1.15f;
+                float depth = Mathf.Clamp(HandPlaneDepth + nz * 3.0f, 1.8f, 4.5f);
+
+                Vector3 targetWorld = _cam.ViewportToWorldPoint(new Vector3(vpX, vpY, depth));
+                Vector3 filteredWorld = rig.JointFilters[i].Filter(targetWorld, unscaledDt);
+                if (applyExtrapolation)
+                {
+                    filteredWorld += Vector3.ClampMagnitude(
+                        rig.JointFilters[i].Velocity * extrapolationSeconds,
+                        maxExtrapolationDistance);
+                }
+
+                rig.SmoothedJointWorld[i] = filteredWorld;
+                rig.Joints[i].position = filteredWorld;
+            }
+
+            for (int i = 0; i < HandConnections.Length; i++)
+            {
+                Vector3 a = rig.SmoothedJointWorld[HandConnections[i][0]];
+                Vector3 b = rig.SmoothedJointWorld[HandConnections[i][1]];
+                Vector3 diff = b - a;
+                float len = diff.magnitude;
+
+                Transform bone = rig.Bones[i];
+                bone.position = (a + b) * 0.5f;
+                if (len > 0.0001f)
+                {
+                    bone.up = diff / len;
+                }
+                rig.BoneLengths[i] = len;
+            }
+
+            rig.CurrentHandColor = gesture switch
+            {
+                "POINT" => GoldColor,
+                "PINCH" => PinchColor,
+                "FIST" => FistColor,
+                _ => CyanColor
+            };
+            ApplyHandVisualState(rig, rig.CurrentHandColor, rig.Visibility);
+
+            Vector2 rawPinchVp = LandmarkToViewport(
+                (pkt.landmarks[4 * 3] + pkt.landmarks[8 * 3]) * 0.5f,
+                (pkt.landmarks[4 * 3 + 1] + pkt.landmarks[8 * 3 + 1]) * 0.5f);
+
+            Vector2 rawPalmVp = LandmarkToViewport(pkt.landmarks[9 * 3], pkt.landmarks[9 * 3 + 1]);
+
+            Vector2 filteredPinchVp = rig.PinchVpFilter.Filter(rawPinchVp, unscaledDt);
+            if (applyExtrapolation)
+            {
+                float maxVpExtrap = ComputeMaxViewportExtrapolation();
+                if (maxVpExtrap > 0f)
+                {
+                    filteredPinchVp += Vector2.ClampMagnitude(
+                        rig.PinchVpFilter.Velocity * extrapolationSeconds,
+                        maxVpExtrap);
+                }
+            }
+
+            rig.LatestPinchVp = filteredPinchVp;
+            rig.LatestPalmVp = rig.PalmVpFilter.Filter(rawPalmVp, unscaledDt);
+        }
+
+        private void UpdateMissingRig(VisualHandRig rig, float unscaledDt)
+        {
+            rig.IsLiveThisFrame = false;
+
+            if (!rig.HasValidPose)
+            {
+                rig.Root.gameObject.SetActive(false);
+                rig.FingerSpark.gameObject.SetActive(false);
+                return;
+            }
+
+            rig.LostTimer += unscaledDt;
+            if (rig.LostTimer <= handLostGraceSeconds)
+            {
+                // Grace window (<150ms): preserve pose without flickering.
+                rig.Visibility = 1f;
+                ApplyHandVisualState(rig, rig.CurrentHandColor, 1f);
+                return;
+            }
+
+            rig.FingerSpark.gameObject.SetActive(false);
+            rig.ConfirmedGesture = "NONE";
+            rig.CandidateGesture = "NONE";
+            rig.CandidateCount = 0;
+
+            rig.Visibility = Mathf.MoveTowards(
+                rig.Visibility,
+                0f,
+                unscaledDt / Mathf.Max(0.05f, handFadeOutSeconds));
+            ApplyHandVisualState(rig, rig.CurrentHandColor, rig.Visibility);
+
+            if (rig.Visibility <= 0.001f)
+            {
+                rig.Root.gameObject.SetActive(false);
+                rig.HasValidPose = false;
+                ResetRigFilters(rig);
+            }
+        }
+
+        private float ComputeMaxViewportExtrapolation()
+        {
+            if (_cam == null || maxExtrapolationDistance <= 0f) return 0f;
+
+            float worldHeight = _cam.orthographic
+                ? Mathf.Max(0.01f, _cam.orthographicSize * 2f)
+                : Mathf.Max(0.01f, 2f * HandPlaneDepth * Mathf.Tan(_cam.fieldOfView * 0.5f * Mathf.Deg2Rad));
+
+            return maxExtrapolationDistance / worldHeight;
+        }
+
+        private static void UpdateRigFingerSpark(VisualHandRig rig, bool active, bool pinchMidpoint)
+        {
+            rig.FingerSpark.gameObject.SetActive(active);
+            if (!active) return;
+
+            rig.FingerSpark.position = pinchMidpoint
+                ? (rig.SmoothedJointWorld[4] + rig.SmoothedJointWorld[8]) * 0.5f
+                : rig.SmoothedJointWorld[8];
+
+            float pulse = pinchMidpoint ? 0.16f : 0.13f + 0.03f * Mathf.Sin(Time.unscaledTime * 9f);
+            rig.FingerSpark.localScale = Vector3.one * pulse;
+        }
+
+        private string ResolveDebouncedGesture(VisualHandRig rig, string rawGesture, bool isNewPacket)
         {
             if (rawGesture == "PINCH")
             {
-                _confirmedGesture = "PINCH";
-                _candidateGesture = "PINCH";
-                _candidateCount = 0;
-                return _confirmedGesture;
+                rig.ConfirmedGesture = "PINCH";
+                rig.CandidateGesture = "PINCH";
+                rig.CandidateCount = 0;
+                return rig.ConfirmedGesture;
             }
 
-            if (_confirmedGesture == "PINCH")
+            if (rig.ConfirmedGesture == "PINCH")
             {
                 // Live pinch release triggers cut immediately.
-                _confirmedGesture = rawGesture;
-                _candidateGesture = rawGesture;
-                _candidateCount = 0;
-                return _confirmedGesture;
+                rig.ConfirmedGesture = rawGesture;
+                rig.CandidateGesture = rawGesture;
+                rig.CandidateCount = 0;
+                return rig.ConfirmedGesture;
             }
 
-            if (_confirmedGesture == "NONE")
+            if (rig.ConfirmedGesture == "NONE")
             {
-                _confirmedGesture = rawGesture;
-                _candidateGesture = rawGesture;
-                _candidateCount = 0;
-                return _confirmedGesture;
+                rig.ConfirmedGesture = rawGesture;
+                rig.CandidateGesture = rawGesture;
+                rig.CandidateCount = 0;
+                return rig.ConfirmedGesture;
             }
 
-            if (rawGesture == _confirmedGesture)
+            if (rawGesture == rig.ConfirmedGesture)
             {
-                _candidateGesture = rawGesture;
-                _candidateCount = 0;
-                return _confirmedGesture;
+                rig.CandidateGesture = rawGesture;
+                rig.CandidateCount = 0;
+                return rig.ConfirmedGesture;
             }
 
             if (isNewPacket)
             {
-                if (rawGesture == _candidateGesture)
+                if (rawGesture == rig.CandidateGesture)
                 {
-                    _candidateCount++;
+                    rig.CandidateCount++;
                 }
                 else
                 {
-                    _candidateGesture = rawGesture;
-                    _candidateCount = 1;
+                    rig.CandidateGesture = rawGesture;
+                    rig.CandidateCount = 1;
                 }
 
-                if (_candidateCount >= Mathf.Max(1, gestureDebounceFrames))
+                if (rig.CandidateCount >= Mathf.Max(1, gestureDebounceFrames))
                 {
-                    _confirmedGesture = rawGesture;
-                    _candidateCount = 0;
+                    rig.ConfirmedGesture = rawGesture;
+                    rig.CandidateCount = 0;
                 }
             }
 
-            return _confirmedGesture;
+            return rig.ConfirmedGesture;
         }
 
         private static Vector2 LandmarkToViewport(float nx, float ny)
@@ -836,34 +1010,34 @@ namespace HandMagicTest
                 0.5f + ((1f - ny) - 0.5f) * 1.15f);
         }
 
-        private void ApplyHandVisualState(Color color, float visibility)
+        private void ApplyHandVisualState(VisualHandRig rig, Color color, float visibility)
         {
             float clampedVis = Mathf.Clamp01(visibility);
             Color faded = new Color(color.r, color.g, color.b, clampedVis);
 
-            _handJointMat.color = faded;
-            if (_handJointMat.HasProperty("_BaseColor")) _handJointMat.SetColor("_BaseColor", faded);
-            if (_handJointMat.HasProperty("_EmissionColor")) _handJointMat.SetColor("_EmissionColor", color * (1.6f * clampedVis));
+            rig.JointMat.color = faded;
+            if (rig.JointMat.HasProperty("_BaseColor")) rig.JointMat.SetColor("_BaseColor", faded);
+            if (rig.JointMat.HasProperty("_EmissionColor")) rig.JointMat.SetColor("_EmissionColor", color * (1.6f * clampedVis));
 
-            _handBoneMat.color = faded;
-            if (_handBoneMat.HasProperty("_BaseColor")) _handBoneMat.SetColor("_BaseColor", faded);
-            if (_handBoneMat.HasProperty("_EmissionColor")) _handBoneMat.SetColor("_EmissionColor", color * (0.9f * clampedVis));
+            rig.BoneMat.color = faded;
+            if (rig.BoneMat.HasProperty("_BaseColor")) rig.BoneMat.SetColor("_BaseColor", faded);
+            if (rig.BoneMat.HasProperty("_EmissionColor")) rig.BoneMat.SetColor("_EmissionColor", color * (0.9f * clampedVis));
 
             float scaleFactor = Mathf.Lerp(0.65f, 1f, clampedVis);
             for (int i = 0; i < 21; i++)
             {
-                if (_joints[i] != null)
+                if (rig.Joints[i] != null)
                 {
-                    _joints[i].localScale = Vector3.one * (_jointBaseScales[i] * scaleFactor);
+                    rig.Joints[i].localScale = Vector3.one * (rig.JointBaseScales[i] * scaleFactor);
                 }
             }
 
             float boneThickness = 0.036f * scaleFactor;
             for (int i = 0; i < HandConnections.Length; i++)
             {
-                if (_bones[i] != null)
+                if (rig.Bones[i] != null)
                 {
-                    _bones[i].localScale = new Vector3(boneThickness, _boneLengths[i] * 0.5f, boneThickness);
+                    rig.Bones[i].localScale = new Vector3(boneThickness, rig.BoneLengths[i] * 0.5f, boneThickness);
                 }
             }
         }
@@ -1210,6 +1384,7 @@ namespace HandMagicTest
         {
             bool connected = _server != null && _server.IsConnected;
             bool wsActive = _server != null && _server.IsWebSocketActive;
+            string transportLabel = _server != null ? _server.ActiveTransportLabel : "None";
 
             GUIStyle boxStyle = new GUIStyle(GUI.skin.box)
             {
@@ -1220,18 +1395,18 @@ namespace HandMagicTest
             };
 
             string connStatus = connected
-                ? (wsActive
-                    ? "<color=#34d399><b>Telefon Bagli (WS)</b></color>"
-                    : "<color=#34d399><b>Telefon Bagli (HTTP)</b></color>")
+                ? $"<color=#34d399><b>Bagli: {transportLabel}</b></color>"
                 : (wsActive
-                    ? "<color=#fbbf24><b>WS Acik - Veri Bekleniyor</b></color>"
-                    : "<color=#fbbf24><b>Telefon Bekleniyor (http://127.0.0.1:8765)</b></color>");
+                    ? "<color=#fbbf24><b>WebSocket Acik - Veri Bekleniyor</b></color>"
+                    : "<color=#fbbf24><b>Baglanti Bekleniyor (UDP:8766 / HTTP:8765)</b></color>");
 
+            string latencyStr = _hasReceivedAnyPacket ? $"{_lastPacketLatencyMs:0.0} ms" : "-- ms";
             string topText =
                 $"{connStatus}\n" +
-                $"Telefon FPS: <b>{_phoneFps:0}</b>   |   Jest: <b>{_lastStatusText}</b>   |   Kesilen Parca: <b>{_sliceCount}</b>";
+                $"FPS: <b>{_trackerFps:0}</b>   |   El: <b>{_detectedHandCount}/2</b>   |   Gecikme: <b>{latencyStr}</b>\n" +
+                $"Jest: <b>{_lastStatusText}</b>   |   Kesilen Parca: <b>{_sliceCount}</b>";
 
-            GUI.Box(new Rect(16, 16, 470, 64), topText, boxStyle);
+            GUI.Box(new Rect(16, 16, 540, 84), topText, boxStyle);
 
             string promptText = _flowState switch
             {

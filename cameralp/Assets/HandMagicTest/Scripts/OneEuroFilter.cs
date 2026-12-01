@@ -7,6 +7,7 @@ namespace HandMagicTest
         public float MinCutoff { get; private set; }
         public float Beta { get; private set; }
         public float DCutoff { get; private set; }
+        public float Velocity => _initialized ? _prevDerivative : 0f;
 
         private bool _initialized;
         private float _prevValue;
@@ -83,6 +84,8 @@ namespace HandMagicTest
             _y.Reset();
         }
 
+        public Vector2 Velocity => new Vector2(_x.Velocity, _y.Velocity);
+
         public Vector2 Filter(Vector2 value, float dt)
         {
             return new Vector2(_x.Filter(value.x, dt), _y.Filter(value.y, dt));
@@ -115,6 +118,8 @@ namespace HandMagicTest
             _y.Reset();
             _z.Reset();
         }
+
+        public Vector3 Velocity => new Vector3(_x.Velocity, _y.Velocity, _z.Velocity);
 
         public Vector3 Filter(Vector3 value, float dt)
         {
