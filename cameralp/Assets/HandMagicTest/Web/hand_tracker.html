@@ -1,0 +1,574 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>El Takip Kamerası - Unity Test</title>
+  <style>
+    :root {
+      --bg: #090d16;
+      --panel: rgba(13, 19, 33, 0.82);
+      --border: rgba(255, 255, 255, 0.14);
+      --text: #f3f6fc;
+      --muted: #9aa8c7;
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --err: #f87171;
+      --accent: #38bdf8;
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    .stage {
+      position: relative;
+      width: 100vw;
+      height: 100dvh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: radial-gradient(circle at center, #11192e 0%, #060911 100%);
+    }
+
+    video, canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      pointer-events: none;
+    }
+
+    .mirror {
+      transform: scaleX(-1);
+    }
+
+    .hud-top {
+      position: fixed;
+      top: max(10px, env(safe-area-inset-top));
+      left: 10px;
+      right: 10px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      justify-content: space-between;
+      z-index: 10;
+      pointer-events: none;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 12px;
+      border-radius: 999px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(8px);
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: 0.2px;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+    }
+
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--warn);
+      box-shadow: 0 0 8px currentColor;
+    }
+
+    .dot.ok {
+      background: var(--ok);
+      color: var(--ok);
+    }
+
+    .dot.err {
+      background: var(--err);
+      color: var(--err);
+    }
+
+    .gesture-badge {
+      padding: 8px 14px;
+      border-radius: 999px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      font-size: 14px;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+
+    .center-msg {
+      position: fixed;
+      z-index: 15;
+      max-width: 90vw;
+      padding: 16px 20px;
+      border-radius: 16px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      text-align: center;
+      font-size: 14px;
+      line-height: 1.5;
+      color: var(--muted);
+      backdrop-filter: blur(10px);
+    }
+
+    .center-msg strong {
+      display: block;
+      margin-bottom: 6px;
+      font-size: 16px;
+      color: var(--text);
+    }
+
+    .hidden {
+      display: none !important;
+    }
+
+    .hud-bottom {
+      position: fixed;
+      bottom: max(14px, env(safe-area-inset-bottom));
+      left: 12px;
+      right: 12px;
+      display: flex;
+      gap: 10px;
+      justify-content: center;
+      z-index: 20;
+    }
+
+    button {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      padding: 12px 18px;
+      border-radius: 14px;
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+      backdrop-filter: blur(8px);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    }
+
+    button.primary {
+      background: linear-gradient(135deg, #0284c7, #2563eb);
+      border-color: rgba(125, 211, 252, 0.45);
+    }
+
+    button:active {
+      transform: scale(0.97);
+    }
+  </style>
+</head>
+<body>
+  <div class="stage">
+    <video id="video" class="mirror" playsinline autoplay muted></video>
+    <canvas id="overlay" class="mirror"></canvas>
+  </div>
+
+  <div class="hud-top">
+    <div class="pill">
+      <span id="unityDot" class="dot"></span>
+      <span id="unityText">Unity Bekleniyor</span>
+      <span style="opacity: 0.4">|</span>
+      <span id="fpsText">0 FPS</span>
+      <span style="opacity: 0.4">|</span>
+      <span id="delegateText">Model...</span>
+    </div>
+    <div id="gestureBadge" class="gesture-badge">NONE</div>
+  </div>
+
+  <div id="centerMsg" class="center-msg">
+    <strong id="centerTitle">El Takibi Hazırlanıyor</strong>
+    <span id="centerSub">MediaPipe el modeli yükleniyor... İlk açılışta birkaç saniye sürebilir.</span>
+  </div>
+
+  <div class="hud-bottom">
+    <button id="startBtn" class="primary">Kamerayı Başlat</button>
+    <button id="flipBtn">Ön / Arka Kamera</button>
+  </div>
+
+  <script type="module">
+    import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs";
+
+    const WASM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm";
+    const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+
+    const HAND_CONNECTIONS = [
+      [0, 1], [1, 2], [2, 3], [3, 4],
+      [0, 5], [5, 6], [6, 7], [7, 8],
+      [5, 9], [9, 10], [10, 11], [11, 12],
+      [9, 13], [13, 14], [14, 15], [15, 16],
+      [13, 17], [17, 18], [18, 19], [19, 20],
+      [0, 17]
+    ];
+
+    const GESTURE_COLORS = {
+      OPEN: "#38bdf8",
+      POINT: "#facc15",
+      PINCH: "#fde047",
+      FIST: "#e879f9",
+      NONE: "#94a3b8"
+    };
+
+    const video = document.getElementById("video");
+    const canvas = document.getElementById("overlay");
+    const ctx = canvas.getContext("2d");
+    const unityDot = document.getElementById("unityDot");
+    const unityText = document.getElementById("unityText");
+    const fpsText = document.getElementById("fpsText");
+    const delegateText = document.getElementById("delegateText");
+    const gestureBadge = document.getElementById("gestureBadge");
+    const centerMsg = document.getElementById("centerMsg");
+    const centerTitle = document.getElementById("centerTitle");
+    const centerSub = document.getElementById("centerSub");
+    const startBtn = document.getElementById("startBtn");
+    const flipBtn = document.getElementById("flipBtn");
+
+    let handLandmarker = null;
+    let activeStream = null;
+    let facingMode = "user";
+    let running = false;
+    let lastVideoTime = -1;
+    let lastDetectTs = 0;
+    let wasPinching = false;
+
+    let frameCounter = 0;
+    let fpsWindowStart = performance.now();
+    let currentFps = 0;
+
+    let inFlight = false;
+    let lastNoHandSentAt = 0;
+    let unityOk = false;
+
+    function setCenterMessage(visible, title = "", sub = "") {
+      if (!visible) {
+        centerMsg.classList.add("hidden");
+        return;
+      }
+      centerTitle.textContent = title;
+      centerSub.textContent = sub;
+      centerMsg.classList.remove("hidden");
+    }
+
+    function setUnityStatus(ok) {
+      unityOk = ok;
+      unityDot.className = ok ? "dot ok" : "dot err";
+      unityText.textContent = ok ? "Unity OK" : "Unity Bekleniyor";
+    }
+
+    async function requestWakeLock() {
+      try {
+        if ("wakeLock" in navigator) {
+          await navigator.wakeLock.request("screen");
+        }
+      } catch (_) {
+        // Wake lock is optional on older mobile browsers.
+      }
+    }
+
+    async function initLandmarker() {
+      const vision = await FilesetResolver.forVisionTasks(WASM_URL);
+      for (const delegate of ["GPU", "CPU"]) {
+        try {
+          handLandmarker = await HandLandmarker.createFromOptions(vision, {
+            baseOptions: {
+              modelAssetPath: MODEL_URL,
+              delegate
+            },
+            runningMode: "VIDEO",
+            numHands: 1,
+            minHandDetectionConfidence: 0.55,
+            minHandPresenceConfidence: 0.55,
+            minTrackingConfidence: 0.50
+          });
+          delegateText.textContent = delegate;
+          return;
+        } catch (err) {
+          console.warn(`MediaPipe ${delegate} delegate init failed:`, err);
+        }
+      }
+      throw new Error("MediaPipe el modeli ne GPU ne CPU ile başlatılamadı.");
+    }
+
+    function stopStream() {
+      if (activeStream) {
+        for (const track of activeStream.getTracks()) {
+          track.stop();
+        }
+        activeStream = null;
+      }
+    }
+
+    async function startCamera() {
+      if (!handLandmarker) {
+        setCenterMessage(true, "Model Bekleniyor", "El takip modeli hâlâ yükleniyor, lütfen biraz bekleyin.");
+        return;
+      }
+
+      stopStream();
+      const shouldMirror = facingMode === "user";
+      video.classList.toggle("mirror", shouldMirror);
+      canvas.classList.toggle("mirror", shouldMirror);
+
+      try {
+        activeStream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: {
+            facingMode: { ideal: facingMode },
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+            frameRate: { ideal: 30, max: 60 }
+          }
+        });
+
+        video.srcObject = activeStream;
+        await video.play();
+        requestWakeLock();
+
+        startBtn.textContent = "Kamerayı Yenile";
+        setCenterMessage(false);
+
+        if (!running) {
+          running = true;
+          requestAnimationFrame(loop);
+        }
+      } catch (err) {
+        console.error(err);
+        setCenterMessage(
+          true,
+          "Kamera İzni Gerekli",
+          "Lütfen aşağıdaki 'Kamerayı Başlat' butonuna dokunup kamera izni verin. (" + err.message + ")"
+        );
+      }
+    }
+
+    function dist2D(a, b, aspect) {
+      return Math.hypot((a.x - b.x) * aspect, a.y - b.y);
+    }
+
+    function classifyGesture(lm, aspect) {
+      const palmSize = Math.max(dist2D(lm[0], lm[9], aspect), 0.05);
+      const isExtended = (tip, pip) => dist2D(lm[tip], lm[0], aspect) > dist2D(lm[pip], lm[0], aspect) * 1.15;
+
+      const idxExt = isExtended(8, 6);
+      const midExt = isExtended(12, 10);
+      const ringExt = isExtended(16, 14);
+      const pinkyExt = isExtended(20, 18);
+
+      const pinchDist = dist2D(lm[4], lm[8], aspect);
+      const pinchRatio = pinchDist / palmSize;
+
+      // Hysteresis avoids rapid flickering around the pinch threshold.
+      if (wasPinching) {
+        wasPinching = pinchRatio < 0.50;
+      } else {
+        wasPinching = pinchRatio < 0.36;
+      }
+
+      const pinchStrength = Math.max(0, Math.min(1, (0.55 - pinchRatio) / (0.55 - 0.18)));
+
+      let gesture = "OPEN";
+      if (wasPinching) {
+        gesture = "PINCH";
+      } else if (!idxExt && !midExt && !ringExt && !pinkyExt) {
+        gesture = "FIST";
+      } else if (idxExt && !midExt && !ringExt) {
+        gesture = "POINT";
+      }
+
+      return { gesture, pinchStrength };
+    }
+
+    function drawHand(lm, gesture) {
+      const w = canvas.width;
+      const h = canvas.height;
+      const color = GESTURE_COLORS[gesture] || "#38bdf8";
+
+      ctx.lineWidth = Math.max(3, w * 0.007);
+      ctx.strokeStyle = color;
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 12;
+
+      for (const [a, b] of HAND_CONNECTIONS) {
+        ctx.beginPath();
+        ctx.moveTo(lm[a].x * w, lm[a].y * h);
+        ctx.lineTo(lm[b].x * w, lm[b].y * h);
+        ctx.stroke();
+      }
+
+      ctx.shadowBlur = 0;
+      for (let i = 0; i < lm.length; i++) {
+        const x = lm[i].x * w;
+        const y = lm[i].y * h;
+        const isTip = i === 4 || i === 8 || i === 12 || i === 16 || i === 20;
+        ctx.beginPath();
+        ctx.arc(x, y, isTip ? 6 : 4, 0, Math.PI * 2);
+        ctx.fillStyle = isTip ? "#ffffff" : color;
+        ctx.fill();
+      }
+
+      if (gesture === "PINCH") {
+        const px = ((lm[4].x + lm[8].x) * 0.5) * w;
+        const py = ((lm[4].y + lm[8].y) * 0.5) * h;
+        ctx.beginPath();
+        ctx.arc(px, py, 16, 0, Math.PI * 2);
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = "#fde047";
+        ctx.stroke();
+      } else if (gesture === "POINT") {
+        ctx.beginPath();
+        ctx.arc(lm[8].x * w, lm[8].y * h, 14, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(250, 204, 21, 0.45)";
+        ctx.fill();
+      }
+    }
+
+    function postHandPacket(payload) {
+      if (inFlight) return;
+      inFlight = true;
+      fetch("/hand", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      })
+        .then((res) => {
+          setUnityStatus(res.ok);
+        })
+        .catch(() => {
+          setUnityStatus(false);
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    }
+
+    function updateHud(gesture) {
+      gestureBadge.textContent = gesture;
+      gestureBadge.style.color = GESTURE_COLORS[gesture] || "#f3f6fc";
+      gestureBadge.style.borderColor = (GESTURE_COLORS[gesture] || "#ffffff") + "66";
+    }
+
+    function loop() {
+      if (!running) return;
+      requestAnimationFrame(loop);
+
+      if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+        return;
+      }
+
+      if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+      }
+
+      if (video.currentTime === lastVideoTime) {
+        return;
+      }
+      lastVideoTime = video.currentTime;
+
+      const now = performance.now();
+      frameCounter++;
+      if (now - fpsWindowStart >= 500) {
+        currentFps = Math.round((frameCounter * 1000) / (now - fpsWindowStart));
+        fpsText.textContent = `${currentFps} FPS`;
+        frameCounter = 0;
+        fpsWindowStart = now;
+      }
+
+      // MediaPipe requires strictly increasing timestamps.
+      const detectTs = Math.max(lastDetectTs + 1, Math.round(now));
+      lastDetectTs = detectTs;
+
+      const results = handLandmarker.detectForVideo(video, detectTs);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      if (results.landmarks && results.landmarks.length > 0) {
+        const lm = results.landmarks[0];
+        const aspect = video.videoWidth / Math.max(1, video.videoHeight);
+        const { gesture, pinchStrength } = classifyGesture(lm, aspect);
+
+        drawHand(lm, gesture);
+        updateHud(gesture);
+
+        const mirrorX = facingMode === "user";
+        const flatLandmarks = new Array(63);
+        for (let i = 0; i < 21; i++) {
+          flatLandmarks[i * 3 + 0] = mirrorX ? (1.0 - lm[i].x) : lm[i].x;
+          flatLandmarks[i * 3 + 1] = lm[i].y;
+          flatLandmarks[i * 3 + 2] = lm[i].z;
+        }
+
+        postHandPacket({
+          detected: true,
+          gesture,
+          pinchStrength: Number(pinchStrength.toFixed(3)),
+          fps: currentFps,
+          landmarks: flatLandmarks
+        });
+      } else {
+        wasPinching = false;
+        updateHud("NONE");
+        if (now - lastNoHandSentAt >= 100) {
+          lastNoHandSentAt = now;
+          postHandPacket({
+            detected: false,
+            gesture: "NONE",
+            pinchStrength: 0,
+            fps: currentFps,
+            landmarks: []
+          });
+        }
+      }
+    }
+
+    startBtn.addEventListener("click", () => {
+      startCamera();
+    });
+
+    flipBtn.addEventListener("click", () => {
+      facingMode = facingMode === "user" ? "environment" : "user";
+      startCamera();
+    });
+
+    async function pingUnity() {
+      if (inFlight) return;
+      try {
+        const res = await fetch("/ping", { cache: "no-store" });
+        setUnityStatus(res.ok);
+      } catch {
+        setUnityStatus(false);
+      }
+    }
+
+    setInterval(pingUnity, 2000);
+    pingUnity();
+
+    (async () => {
+      try {
+        await initLandmarker();
+        setCenterMessage(true, "Model Hazır", "Kamera başlatılıyor...");
+        await startCamera();
+      } catch (err) {
+        console.error(err);
+        delegateText.textContent = "Hata";
+        setCenterMessage(true, "Model Yüklenemedi", err.message || String(err));
+      }
+    })();
+  </script>
+</body>
+</html>
