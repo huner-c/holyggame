@@ -32,6 +32,9 @@ GESTURE_NAMES = ("NONE", "OPEN", "POINT", "PINCH", "FIST")
 
 DEBOUNCE_FRAMES = 3
 HAND_LOST_GRACE_MS = 150.0
+PINCH_ENTER_3D = 0.22
+PINCH_EXIT_3D = 0.34
+PALM_3D_MIN = 0.03
 
 MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/"
@@ -102,10 +105,15 @@ class ProcessedHand:
     pinch_strength: float
     landmarks: Sequence[Any]
     world_landmarks: Sequence[Any] | None
+    pinch_ratio_3d: float = 0.0
 
 
 def _dist2d(a: Any, b: Any, aspect: float) -> float:
     return math.hypot((a.x - b.x) * aspect, a.y - b.y)
+
+
+def _dist3d(a: Any, b: Any) -> float:
+    return math.sqrt((a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2)
 
 
 def _debounce_gesture(state: HandGestureState, raw_gesture: int) -> int:
@@ -116,7 +124,7 @@ def _debounce_gesture(state: HandGestureState, raw_gesture: int) -> int:
         return state.confirmed_gesture
 
     if state.confirmed_gesture == GESTURE_PINCH:
-        # Release pinch immediately once pinchRatio passes exit hysteresis (0.50).
+        # Release pinch immediately once pinchRatio3D passes exit hysteresis (0.34).
         state.confirmed_gesture = raw_gesture
         state.candidate_gesture = raw_gesture
         state.candidate_count = 0
@@ -148,12 +156,12 @@ def _debounce_gesture(state: HandGestureState, raw_gesture: int) -> int:
 
 def classify_hand_gesture(
     lm: Sequence[Any],
+    wlm: Sequence[Any] | None,
     aspect: float,
     state: HandGestureState,
     now_ms: float,
-) -> tuple[int, float]:
-    """Classify gesture and pinch strength using the exact hand_tracker.html math."""
-    palm_size = max(_dist2d(lm[0], lm[9], aspect), 0.05)
+) -> tuple[int, float, float]:
+    """Classify gesture using 3D world-landmark pinch contact + OK-sign filtering."""
 
     def is_extended(tip: int, pip: int) -> bool:
         return _dist2d(lm[tip], lm[0], aspect) > _dist2d(lm[pip], lm[0], aspect) * 1.15
@@ -163,16 +171,24 @@ def classify_hand_gesture(
     ring_ext = is_extended(16, 14)
     pinky_ext = is_extended(20, 18)
 
-    pinch_dist = _dist2d(lm[4], lm[8], aspect)
-    pinch_ratio = pinch_dist / palm_size
-
-    # Per-hand hysteresis avoids rapid flickering around the pinch threshold.
-    if state.was_pinching:
-        state.was_pinching = pinch_ratio < 0.50
+    if wlm is not None and len(wlm) >= 21:
+        palm_size_3d = max(_dist3d(wlm[0], wlm[9]), PALM_3D_MIN)
+        pinch_ratio_3d = _dist3d(wlm[4], wlm[8]) / palm_size_3d
     else:
-        state.was_pinching = pinch_ratio < 0.36
+        palm_size_2d = max(_dist2d(lm[0], lm[9], aspect), 0.05)
+        pinch_ratio_3d = _dist2d(lm[4], lm[8], aspect) / palm_size_2d
 
-    pinch_strength = max(0.0, min(1.0, (0.55 - pinch_ratio) / (0.55 - 0.18)))
+    # OK-sign rule: at least 2 of middle, ring, pinky must be extended to allow PINCH.
+    ok_fingers_open = int(mid_ext) + int(ring_ext) + int(pinky_ext)
+    ok_sign_valid = ok_fingers_open >= 2
+
+    # Per-hand 3D hysteresis avoids accidental pinch triggers or threshold flicker.
+    if state.was_pinching:
+        state.was_pinching = (pinch_ratio_3d < PINCH_EXIT_3D) and ok_sign_valid
+    else:
+        state.was_pinching = (pinch_ratio_3d <= PINCH_ENTER_3D) and ok_sign_valid
+
+    pinch_strength = max(0.0, min(1.0, (0.38 - pinch_ratio_3d) / (0.38 - 0.12)))
 
     if state.was_pinching:
         raw_gesture = GESTURE_PINCH
@@ -185,7 +201,7 @@ def classify_hand_gesture(
 
     state.last_seen_ms = now_ms
     gesture_id = _debounce_gesture(state, raw_gesture)
-    return gesture_id, pinch_strength
+    return gesture_id, pinch_strength, pinch_ratio_3d
 
 
 def _flatten_landmarks(landmarks: Sequence[Any] | None) -> list[float]:
@@ -444,7 +460,7 @@ def draw_preview(
         wx, wy = pts[0]
         cv2.putText(
             frame,
-            f"{label}:{gname} ({hand.pinch_strength:.2f})",
+            f"{label}:{gname} pinch3D:{hand.pinch_ratio_3d:.2f}",
             (max(8, wx - 40), max(24, wy - 12)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.55,
@@ -453,8 +469,16 @@ def draw_preview(
             cv2.LINE_AA,
         )
 
-    hud = f"FPS: {fps:.1f} | Hands: {len(processed_hands)} | Seq: {sequence} | [q] Quit"
-    cv2.rectangle(frame, (6, 6), (min(w - 6, 470), 34), (10, 14, 24), -1)
+    if processed_hands:
+        pinch_info = " ".join(
+            f"{'R' if hd.handedness_id == 1 else 'L'}:{hd.pinch_ratio_3d:.2f}"
+            for hd in processed_hands
+        )
+    else:
+        pinch_info = "--"
+
+    hud = f"FPS: {fps:.1f} | Hands: {len(processed_hands)} | pinch3D: {pinch_info} | [q] Quit"
+    cv2.rectangle(frame, (6, 6), (min(w - 6, 560), 34), (10, 14, 24), -1)
     cv2.putText(frame, hud, (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (240, 244, 252), 1, cv2.LINE_AA)
 
 
@@ -475,7 +499,9 @@ def process_detected_hands(
         used_slots.add(slot)
 
         state = hand_states[slot]
-        gesture_id, pinch_strength = classify_hand_gesture(det.landmarks, aspect, state, now_ms)
+        gesture_id, pinch_strength, pinch_ratio_3d = classify_hand_gesture(
+            det.landmarks, det.world_landmarks, aspect, state, now_ms
+        )
         processed.append(
             ProcessedHand(
                 handedness_id=det.handedness_id,
@@ -483,6 +509,7 @@ def process_detected_hands(
                 pinch_strength=pinch_strength,
                 landmarks=det.landmarks,
                 world_landmarks=det.world_landmarks,
+                pinch_ratio_3d=pinch_ratio_3d,
             )
         )
 
@@ -586,7 +613,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if processed_hands:
                     summary = ", ".join(
                         f"{'R' if hd.handedness_id == 1 else 'L'}:{GESTURE_NAMES[hd.gesture_id]}"
-                        f"({hd.pinch_strength:.2f})"
+                        f"(pinch3D={hd.pinch_ratio_3d:.2f})"
                         for hd in processed_hands
                     )
                 else:

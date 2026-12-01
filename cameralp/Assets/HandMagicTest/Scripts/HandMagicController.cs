@@ -17,27 +17,26 @@ namespace HandMagicTest
 
     public class HandMagicController : MonoBehaviour
     {
-        private static readonly int[][] HandConnections =
-        {
-            new[] { 0, 1 }, new[] { 1, 2 }, new[] { 2, 3 }, new[] { 3, 4 },
-            new[] { 0, 5 }, new[] { 5, 6 }, new[] { 6, 7 }, new[] { 7, 8 },
-            new[] { 5, 9 }, new[] { 9, 10 }, new[] { 10, 11 }, new[] { 11, 12 },
-            new[] { 9, 13 }, new[] { 13, 14 }, new[] { 14, 15 }, new[] { 15, 16 },
-            new[] { 13, 17 }, new[] { 17, 18 }, new[] { 18, 19 }, new[] { 19, 20 },
-            new[] { 0, 17 }
-        };
-
         private const int MaxHands = 2;
-        private const float HandPlaneDepth = 3.1f;
 
         private static readonly Color CyanColor = new Color(0.22f, 0.74f, 0.97f);
         private static readonly Color GoldColor = new Color(0.98f, 0.80f, 0.08f);
         private static readonly Color PinchColor = new Color(1.00f, 0.94f, 0.55f);
         private static readonly Color FistColor = new Color(0.91f, 0.47f, 0.98f);
         private static readonly Color HdrBladeColor = new Color(3.6f, 2.7f, 0.9f, 1f);
+        private static readonly Color HdrArmedSparkColor = new Color(5.4f, 4.0f, 1.0f, 1f);
         private static readonly Color HdrImpactFlashColor = new Color(5.2f, 4.6f, 2.8f, 1f);
         private static readonly Color HdrRuneColor = new Color(3.4f, 2.5f, 0.85f, 1f);
         private static readonly int BaseColorId = Shader.PropertyToID("_BaseColor");
+
+        [Header("FPS Arm & Glove Appearance")]
+        [SerializeField] private GameObject customRiggedHandPrefab;
+        [SerializeField] private Vector3 armAnchorLocalOffset = new Vector3(0.38f, -0.44f, 0.08f);
+        [SerializeField, Range(0.45f, 0.80f)] private float handMinDepth = 0.55f;
+        [SerializeField, Range(0.60f, 1.00f)] private float handBaseDepth = 0.78f;
+        [SerializeField, Range(0.85f, 1.40f)] private float handMaxDepth = 1.10f;
+        [SerializeField, Range(0.05f, 0.40f)] private float recoilDuration = 0.22f;
+        [SerializeField, Range(0f, 0.15f)] private float recoilKickDistance = 0.075f;
 
         [Header("One-Euro Filter")]
         [SerializeField] private float jointMinCutoff = 1.8f;
@@ -54,13 +53,24 @@ namespace HandMagicTest
         [SerializeField] private float handLostGraceSeconds = 0.15f;
         [SerializeField] private float handFadeOutSeconds = 0.25f;
         [SerializeField] private int gestureDebounceFrames = 2;
-        [SerializeField] private bool requirePointBeforePinch = false;
+
+        [Header("Arm & Cut State Machine")]
+        [SerializeField] private float pointArmHoldSeconds = 0.15f;
+        [SerializeField] private float cutArmDurationSeconds = 2.5f;
+        [SerializeField] private float minSlashDragDistance = 0.08f;
 
         [Header("Anime Slash Feel (Hit-Stop & VFX)")]
         [SerializeField] private float hitStopDuration = 0.06f;
         [SerializeField] private float hitStopTimeScale = 0.05f;
         [SerializeField] private float impactPostDuration = 0.24f;
         [SerializeField] private float impactVfxDuration = 0.18f;
+
+        [Header("FPS Exploration Movement")]
+        [SerializeField] private float walkSpeed = 3.8f;
+        [SerializeField] private float sprintSpeed = 6.2f;
+        [SerializeField] private float lookSensitivity = 0.22f;
+        [SerializeField] private float keyboardTurnSpeed = 70f;
+        [SerializeField] private float playerEyeHeight = 1.7f;
 
         private HandTrackingServer _server;
         private HandMagicArenaBuilder _arenaBuilder;
@@ -86,6 +96,10 @@ namespace HandMagicTest
         private HandFlowState _flowState = HandFlowState.None;
         private float _releaseFlashTimer;
 
+        private bool _isCutArmed;
+        private float _pointHoldTimer;
+        private float _armExpireTime;
+
         private bool _isPinchDragging;
         private Vector2 _dragStartVp;
         private Vector2 _dragCurrentVp;
@@ -100,6 +114,8 @@ namespace HandMagicTest
         private float _impactPostRemaining;
         private float _shakeTimer;
         private Vector3 _camBaseLocalPos;
+        private float _camYaw;
+        private float _camPitch;
         private int _sliceCount;
         private string _lastStatusText = "NONE";
         private float _trackerFps;
@@ -112,22 +128,12 @@ namespace HandMagicTest
 
         private class VisualHandRig
         {
-            public Transform Root;
-            public readonly Transform[] Joints = new Transform[21];
-            public readonly Renderer[] JointRenderers = new Renderer[21];
-            public readonly float[] JointBaseScales = new float[21];
-            public readonly Transform[] Bones = new Transform[21];
-            public readonly Renderer[] BoneRenderers = new Renderer[21];
-            public readonly float[] BoneLengths = new float[21];
+            public FpsHandArmRig ArmRig;
+            public bool IsRightHand;
             public readonly Vector3[] SmoothedJointWorld = new Vector3[21];
             public readonly OneEuroFilter3[] JointFilters = new OneEuroFilter3[21];
             public OneEuroFilter2 PinchVpFilter;
             public OneEuroFilter2 PalmVpFilter;
-
-            public Transform FingerSpark;
-            public Material JointMat;
-            public Material BoneMat;
-            public Color CurrentHandColor = CyanColor;
 
             public bool HasValidPose;
             public float LostTimer;
@@ -174,10 +180,11 @@ namespace HandMagicTest
 
             if (_cam != null)
             {
-                _camBaseLocalPos = _cam.transform.position;
+                _cam.nearClipPlane = 0.05f;
+                SyncCameraAnglesFromTransform();
             }
 
-            _cutCapMaterial = CreateUrpLitMaterial(new Color(1.0f, 0.55f, 0.18f), 0.35f, 1.8f);
+            _cutCapMaterial = CreateUrpLitMaterial(new Color(1.0f, 0.96f, 0.80f), 0.78f, 3.6f);
             _runeTexture = CreateMagicRuneTexture();
             _sparkTexture = CreateSoftParticleTexture();
             _particleMaterial = CreateParticleAdditiveMaterial(_sparkTexture);
@@ -203,9 +210,7 @@ namespace HandMagicTest
             for (int i = 0; i < _handRigs.Length; i++)
             {
                 VisualHandRig rig = _handRigs[i];
-                if (rig == null) continue;
-                if (rig.JointMat != null) Destroy(rig.JointMat);
-                if (rig.BoneMat != null) Destroy(rig.BoneMat);
+                rig?.ArmRig?.Dispose();
             }
             if (_cutCapMaterial != null) Destroy(_cutCapMaterial);
             if (_particleMaterial != null) Destroy(_particleMaterial);
@@ -375,59 +380,13 @@ namespace HandMagicTest
 
         private VisualHandRig CreateVisualHandRig(int rigIndex)
         {
-            var rig = new VisualHandRig();
+            bool isRightHand = rigIndex == 1;
+            var rig = new VisualHandRig
+            {
+                IsRightHand = isRightHand,
+                ArmRig = new FpsHandArmRig(transform, rigIndex, isRightHand, _fingerSparkMat, customRiggedHandPrefab)
+            };
             InitRigFilters(rig);
-
-            rig.Root = new GameObject($"Virtual3DHand_{rigIndex}").transform;
-            rig.Root.SetParent(transform, false);
-
-            rig.JointMat = CreateUrpLitMaterial(CyanColor, 0.7f, 1.6f);
-            rig.BoneMat = CreateUrpLitMaterial(CyanColor, 0.5f, 0.9f);
-            ConfigureUrpTransparent(rig.JointMat);
-            ConfigureUrpTransparent(rig.BoneMat);
-
-            for (int i = 0; i < 21; i++)
-            {
-                GameObject sphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
-                sphere.name = $"Joint_{i}";
-                sphere.transform.SetParent(rig.Root, false);
-                Destroy(sphere.GetComponent<Collider>());
-
-                bool isTip = i == 4 || i == 8 || i == 12 || i == 16 || i == 20;
-                float baseScale = isTip ? 0.085f : 0.062f;
-                rig.JointBaseScales[i] = baseScale;
-                sphere.transform.localScale = Vector3.one * baseScale;
-
-                Renderer rend = sphere.GetComponent<Renderer>();
-                rend.sharedMaterial = rig.JointMat;
-
-                rig.Joints[i] = sphere.transform;
-                rig.JointRenderers[i] = rend;
-            }
-
-            for (int i = 0; i < HandConnections.Length; i++)
-            {
-                GameObject cyl = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
-                cyl.name = $"Bone_{i}";
-                cyl.transform.SetParent(rig.Root, false);
-                Destroy(cyl.GetComponent<Collider>());
-
-                Renderer rend = cyl.GetComponent<Renderer>();
-                rend.sharedMaterial = rig.BoneMat;
-
-                rig.Bones[i] = cyl.transform;
-                rig.BoneRenderers[i] = rend;
-            }
-
-            rig.FingerSpark = GameObject.CreatePrimitive(PrimitiveType.Sphere).transform;
-            rig.FingerSpark.name = "FingerSpark";
-            rig.FingerSpark.SetParent(rig.Root, false);
-            Destroy(rig.FingerSpark.GetComponent<Collider>());
-            rig.FingerSpark.localScale = Vector3.one * 0.14f;
-            rig.FingerSpark.GetComponent<Renderer>().sharedMaterial = _fingerSparkMat;
-            rig.FingerSpark.gameObject.SetActive(false);
-
-            rig.Root.gameObject.SetActive(false);
             return rig;
         }
 
@@ -545,9 +504,29 @@ namespace HandMagicTest
             return tex;
         }
 
+        private void SyncCameraAnglesFromTransform()
+        {
+            if (_cam == null) return;
+            Vector3 euler = _cam.transform.eulerAngles;
+            _camYaw = euler.y;
+            _camPitch = euler.x > 180f ? euler.x - 360f : euler.x;
+            _camPitch = Mathf.Clamp(_camPitch, -55f, 65f);
+            _camBaseLocalPos = _cam.transform.position;
+            _camBaseLocalPos.y = playerEyeHeight;
+            _cam.transform.position = _camBaseLocalPos;
+        }
+
         private void Update()
         {
-            if (_cam == null) _cam = Camera.main;
+            if (_cam == null)
+            {
+                _cam = Camera.main;
+                if (_cam != null)
+                {
+                    _cam.nearClipPlane = 0.05f;
+                    SyncCameraAnglesFromTransform();
+                }
+            }
 
             float unscaledDt = Mathf.Max(Time.unscaledDeltaTime, 1e-4f);
 
@@ -580,13 +559,13 @@ namespace HandMagicTest
                 _releaseFlashTimer = Mathf.Max(0f, _releaseFlashTimer - unscaledDt);
             }
 
-            HandleKeyboardAndMouseFallback();
-            UpdateHandFromServer(unscaledDt);
+            HandleKeyboardAndMouseFallback(unscaledDt);
             UpdateCameraShake(unscaledDt);
+            UpdateHandFromServer(unscaledDt);
             UpdateImpactVfx(unscaledDt);
         }
 
-        private void HandleKeyboardAndMouseFallback()
+        private void HandleKeyboardAndMouseFallback(float unscaledDt)
         {
             if (Keyboard.current != null && Keyboard.current.rKey.wasPressedThisFrame)
             {
@@ -594,7 +573,11 @@ namespace HandMagicTest
                 _arenaBuilder?.ResetArena();
             }
 
-            if (_cam == null || Mouse.current == null) return;
+            if (_cam == null) return;
+
+            UpdateFpsCameraMovement(unscaledDt);
+
+            if (Mouse.current == null) return;
 
             Vector2 mousePos = Mouse.current.position.ReadValue();
             Vector2 mouseVp = new Vector2(mousePos.x / Mathf.Max(1f, Screen.width), mousePos.y / Mathf.Max(1f, Screen.height));
@@ -619,6 +602,51 @@ namespace HandMagicTest
                     _releaseFlashTimer = 0.35f;
                 }
             }
+        }
+
+        private void UpdateFpsCameraMovement(float unscaledDt)
+        {
+            if (Mouse.current != null && Mouse.current.rightButton.isPressed)
+            {
+                Vector2 delta = Mouse.current.delta.ReadValue();
+                _camYaw += delta.x * lookSensitivity;
+                _camPitch = Mathf.Clamp(_camPitch - delta.y * lookSensitivity, -55f, 65f);
+            }
+
+            if (Keyboard.current != null)
+            {
+                float turn = 0f;
+                if (Keyboard.current.leftArrowKey.isPressed) turn -= 1f;
+                if (Keyboard.current.rightArrowKey.isPressed) turn += 1f;
+                if (Mathf.Abs(turn) > 0.01f)
+                {
+                    _camYaw += turn * keyboardTurnSpeed * unscaledDt;
+                }
+
+                float moveForward = 0f;
+                float moveRight = 0f;
+                if (Keyboard.current.wKey.isPressed || Keyboard.current.upArrowKey.isPressed) moveForward += 1f;
+                if (Keyboard.current.sKey.isPressed || Keyboard.current.downArrowKey.isPressed) moveForward -= 1f;
+                if (Keyboard.current.dKey.isPressed) moveRight += 1f;
+                if (Keyboard.current.aKey.isPressed) moveRight -= 1f;
+
+                if (Mathf.Abs(moveForward) > 0.01f || Mathf.Abs(moveRight) > 0.01f)
+                {
+                    Quaternion yawRot = Quaternion.Euler(0f, _camYaw, 0f);
+                    Vector3 flatFwd = yawRot * Vector3.forward;
+                    Vector3 flatRight = yawRot * Vector3.right;
+                    Vector3 moveDir = (flatFwd * moveForward + flatRight * moveRight).normalized;
+
+                    bool sprinting = Keyboard.current.leftShiftKey.isPressed || Keyboard.current.rightShiftKey.isPressed;
+                    float speed = sprinting ? sprintSpeed : walkSpeed;
+                    _camBaseLocalPos += moveDir * (speed * unscaledDt);
+                    _camBaseLocalPos.x = Mathf.Clamp(_camBaseLocalPos.x, -18f, 18f);
+                    _camBaseLocalPos.z = Mathf.Clamp(_camBaseLocalPos.z, -18f, 14f);
+                }
+            }
+
+            _camBaseLocalPos.y = playerEyeHeight;
+            _cam.transform.rotation = Quaternion.Euler(_camPitch, _camYaw, 0f);
         }
 
         private void UpdateHandFromServer(float unscaledDt)
@@ -676,6 +704,7 @@ namespace HandMagicTest
                 }
             }
 
+            int nextPrimary = _primaryRigIndex;
             if (_isPinchDragging && _handRigs[_primaryRigIndex] != null && _handRigs[_primaryRigIndex].HasValidPose)
             {
                 // Keep driving the active pinch drag on the same hand until released or grace expires.
@@ -686,11 +715,17 @@ namespace HandMagicTest
             }
             else if (_frameSlotPackets[1] != null)
             {
-                _primaryRigIndex = 1;
+                nextPrimary = 1;
             }
             else if (_frameSlotPackets[0] != null)
             {
-                _primaryRigIndex = 0;
+                nextPrimary = 0;
+            }
+
+            if (nextPrimary != _primaryRigIndex)
+            {
+                _primaryRigIndex = nextPrimary;
+                ResetCutArmState();
             }
 
             VisualHandRig primary = _handRigs[_primaryRigIndex];
@@ -698,15 +733,18 @@ namespace HandMagicTest
             {
                 if (primary == null || !primary.HasValidPose)
                 {
+                    ResetCutArmState();
                     _lastStatusText = hasFrame && ageSeconds < 2.0f ? "NONE" : "DISCONNECTED";
                     if (!_isMouseDragging) _slashLine.enabled = false;
                     _flowState = _releaseFlashTimer > 0f ? HandFlowState.ReleaseCut : HandFlowState.None;
+                    UpdateAllArmPoses(unscaledDt);
                     return;
                 }
 
                 if (primary.LostTimer <= handLostGraceSeconds)
                 {
-                    // Grace window (<150ms): preserve active PINCH drag without triggering a false cut.
+                    // Grace window (<150ms): preserve active PINCH drag and armed state without flickering.
+                    UpdateAllArmPoses(unscaledDt);
                     return;
                 }
 
@@ -716,21 +754,42 @@ namespace HandMagicTest
                     if (!_isMouseDragging) _slashLine.enabled = false;
                 }
 
+                ResetCutArmState();
                 _prevGesture = "NONE";
                 _flowState = _releaseFlashTimer > 0f ? HandFlowState.ReleaseCut : HandFlowState.None;
                 _lastStatusText = hasFrame && ageSeconds < 2.0f ? "NONE" : "DISCONNECTED";
+                UpdateAllArmPoses(unscaledDt);
                 return;
             }
 
             string gesture = primary.ConfirmedGesture;
             _lastStatusText = gesture;
 
+            if (_isCutArmed && !_isPinchDragging && Time.unscaledTime > _armExpireTime)
+            {
+                _isCutArmed = false;
+            }
+
+            // Stage 1: Armed (POINT held for >= 0.15s arms the cut window for 2.5s)
+            if (gesture == "POINT")
+            {
+                _pointHoldTimer += unscaledDt;
+                if (_pointHoldTimer >= pointArmHoldSeconds)
+                {
+                    _isCutArmed = true;
+                    _armExpireTime = Time.unscaledTime + cutArmDurationSeconds;
+                }
+            }
+            else
+            {
+                _pointHoldTimer = 0f;
+            }
+
             Vector2 pinchVp = primary.LatestPinchVp;
             Vector2 palmVp = primary.LatestPalmVp;
 
-            bool canPinch = !requirePointBeforePinch ||
-                            _flowState == HandFlowState.PointReady ||
-                            _flowState == HandFlowState.PinchDragging;
+            // Stage 2: Draw (PINCH starts dragging only when armed)
+            bool canPinch = _isCutArmed || _isPinchDragging;
 
             if (gesture == "PINCH" && canPinch)
             {
@@ -745,27 +804,29 @@ namespace HandMagicTest
             }
             else
             {
+                // Stage 3: Release & Cut
                 if (_isPinchDragging)
                 {
                     _isPinchDragging = false;
                     if (!_isMouseDragging) _slashLine.enabled = false;
 
-                    if (Vector2.Distance(_dragStartVp, _dragCurrentVp) > 0.09f)
+                    if (Vector2.Distance(_dragStartVp, _dragCurrentVp) > minSlashDragDistance)
                     {
                         PerformSpatialSlash(_dragStartVp, _dragCurrentVp);
+                        ResetCutArmState();
                         _releaseFlashTimer = 0.35f;
                         _flowState = HandFlowState.ReleaseCut;
                     }
                     else
                     {
-                        _flowState = gesture == "POINT" ? HandFlowState.PointReady : HandFlowState.HandDetected;
+                        _flowState = _isCutArmed ? HandFlowState.PointReady : HandFlowState.HandDetected;
                     }
                 }
                 else if (_releaseFlashTimer > 0f)
                 {
                     _flowState = HandFlowState.ReleaseCut;
                 }
-                else if (gesture == "POINT")
+                else if (_isCutArmed)
                 {
                     _flowState = HandFlowState.PointReady;
                 }
@@ -775,7 +836,8 @@ namespace HandMagicTest
                 }
             }
 
-            UpdateRigFingerSpark(primary, gesture == "POINT" || _isPinchDragging, _isPinchDragging);
+            UpdateAllArmPoses(unscaledDt);
+            UpdatePrimaryFingerSpark(primary, gesture);
 
             VisualHandRig secondary = _handRigs[1 - _primaryRigIndex];
             if (secondary != null && secondary.IsLiveThisFrame)
@@ -797,12 +859,42 @@ namespace HandMagicTest
             _prevGesture = gesture;
         }
 
+        private void UpdateAllArmPoses(float unscaledDt)
+        {
+            for (int slot = 0; slot < MaxHands; slot++)
+            {
+                VisualHandRig rig = _handRigs[slot];
+                if (rig == null || rig.ArmRig == null || !rig.HasValidPose) continue;
+
+                bool isPrimary = slot == _primaryRigIndex;
+                bool isArmed = isPrimary && _isCutArmed;
+                bool isDragging = isPrimary ? _isPinchDragging : (rig.IsLiveThisFrame && rig.ConfirmedGesture == "PINCH");
+
+                rig.ArmRig.UpdatePose(
+                    _cam,
+                    rig.SmoothedJointWorld,
+                    armAnchorLocalOffset,
+                    rig.Visibility,
+                    rig.ConfirmedGesture,
+                    isArmed,
+                    isDragging,
+                    unscaledDt);
+            }
+        }
+
+        private void ResetCutArmState()
+        {
+            _isCutArmed = false;
+            _pointHoldTimer = 0f;
+            _armExpireTime = 0f;
+        }
+
         private void UpdateLiveRig(VisualHandRig rig, HandPacket pkt, uint frameSequence, float unscaledDt)
         {
             rig.IsLiveThisFrame = true;
             rig.LostTimer = 0f;
             rig.HasValidPose = true;
-            rig.Root.gameObject.SetActive(true);
+            rig.ArmRig?.SetActive(true);
             rig.Visibility = Mathf.MoveTowards(rig.Visibility, 1f, unscaledDt * 12f);
 
             bool isNewPacket = frameSequence != rig.LastProcessedSequence || !ReferenceEquals(pkt, rig.LastProcessedPacket);
@@ -810,7 +902,7 @@ namespace HandMagicTest
             rig.LastProcessedPacket = pkt;
 
             string rawGesture = string.IsNullOrEmpty(pkt.gesture) ? "OPEN" : pkt.gesture;
-            string gesture = ResolveDebouncedGesture(rig, rawGesture, isNewPacket);
+            ResolveDebouncedGesture(rig, rawGesture, isNewPacket);
 
             bool applyExtrapolation = extrapolationSeconds > 0f && maxExtrapolationDistance > 0f;
 
@@ -822,7 +914,7 @@ namespace HandMagicTest
 
                 float vpX = 0.5f + (nx - 0.5f) * 1.15f;
                 float vpY = 0.5f + ((1f - ny) - 0.5f) * 1.15f;
-                float depth = Mathf.Clamp(HandPlaneDepth + nz * 3.0f, 1.8f, 4.5f);
+                float depth = Mathf.Clamp(handBaseDepth + nz * 0.95f, handMinDepth, handMaxDepth);
 
                 Vector3 targetWorld = _cam.ViewportToWorldPoint(new Vector3(vpX, vpY, depth));
                 Vector3 filteredWorld = rig.JointFilters[i].Filter(targetWorld, unscaledDt);
@@ -834,33 +926,7 @@ namespace HandMagicTest
                 }
 
                 rig.SmoothedJointWorld[i] = filteredWorld;
-                rig.Joints[i].position = filteredWorld;
             }
-
-            for (int i = 0; i < HandConnections.Length; i++)
-            {
-                Vector3 a = rig.SmoothedJointWorld[HandConnections[i][0]];
-                Vector3 b = rig.SmoothedJointWorld[HandConnections[i][1]];
-                Vector3 diff = b - a;
-                float len = diff.magnitude;
-
-                Transform bone = rig.Bones[i];
-                bone.position = (a + b) * 0.5f;
-                if (len > 0.0001f)
-                {
-                    bone.up = diff / len;
-                }
-                rig.BoneLengths[i] = len;
-            }
-
-            rig.CurrentHandColor = gesture switch
-            {
-                "POINT" => GoldColor,
-                "PINCH" => PinchColor,
-                "FIST" => FistColor,
-                _ => CyanColor
-            };
-            ApplyHandVisualState(rig, rig.CurrentHandColor, rig.Visibility);
 
             Vector2 rawPinchVp = LandmarkToViewport(
                 (pkt.landmarks[4 * 3] + pkt.landmarks[8 * 3]) * 0.5f,
@@ -890,8 +956,8 @@ namespace HandMagicTest
 
             if (!rig.HasValidPose)
             {
-                rig.Root.gameObject.SetActive(false);
-                rig.FingerSpark.gameObject.SetActive(false);
+                rig.ArmRig?.SetActive(false);
+                if (rig.ArmRig?.FingerSpark != null) rig.ArmRig.FingerSpark.gameObject.SetActive(false);
                 return;
             }
 
@@ -900,11 +966,10 @@ namespace HandMagicTest
             {
                 // Grace window (<150ms): preserve pose without flickering.
                 rig.Visibility = 1f;
-                ApplyHandVisualState(rig, rig.CurrentHandColor, 1f);
                 return;
             }
 
-            rig.FingerSpark.gameObject.SetActive(false);
+            if (rig.ArmRig?.FingerSpark != null) rig.ArmRig.FingerSpark.gameObject.SetActive(false);
             rig.ConfirmedGesture = "NONE";
             rig.CandidateGesture = "NONE";
             rig.CandidateCount = 0;
@@ -913,11 +978,10 @@ namespace HandMagicTest
                 rig.Visibility,
                 0f,
                 unscaledDt / Mathf.Max(0.05f, handFadeOutSeconds));
-            ApplyHandVisualState(rig, rig.CurrentHandColor, rig.Visibility);
 
             if (rig.Visibility <= 0.001f)
             {
-                rig.Root.gameObject.SetActive(false);
+                rig.ArmRig?.SetActive(false);
                 rig.HasValidPose = false;
                 ResetRigFilters(rig);
             }
@@ -929,22 +993,74 @@ namespace HandMagicTest
 
             float worldHeight = _cam.orthographic
                 ? Mathf.Max(0.01f, _cam.orthographicSize * 2f)
-                : Mathf.Max(0.01f, 2f * HandPlaneDepth * Mathf.Tan(_cam.fieldOfView * 0.5f * Mathf.Deg2Rad));
+                : Mathf.Max(0.01f, 2f * handBaseDepth * Mathf.Tan(_cam.fieldOfView * 0.5f * Mathf.Deg2Rad));
 
             return maxExtrapolationDistance / worldHeight;
         }
 
-        private static void UpdateRigFingerSpark(VisualHandRig rig, bool active, bool pinchMidpoint)
+        private void UpdatePrimaryFingerSpark(VisualHandRig rig, string gesture)
         {
-            rig.FingerSpark.gameObject.SetActive(active);
+            if (rig.ArmRig == null || rig.ArmRig.FingerSpark == null) return;
+
+            bool active = gesture == "POINT" || _isCutArmed || _isPinchDragging;
+            rig.ArmRig.FingerSpark.gameObject.SetActive(active);
             if (!active) return;
 
-            rig.FingerSpark.position = pinchMidpoint
-                ? (rig.SmoothedJointWorld[4] + rig.SmoothedJointWorld[8]) * 0.5f
-                : rig.SmoothedJointWorld[8];
+            rig.ArmRig.FingerSpark.position = _isPinchDragging
+                ? (rig.ArmRig.GetRenderJoint(4) + rig.ArmRig.GetRenderJoint(8)) * 0.5f
+                : rig.ArmRig.GetRenderJoint(8);
 
-            float pulse = pinchMidpoint ? 0.16f : 0.13f + 0.03f * Mathf.Sin(Time.unscaledTime * 9f);
-            rig.FingerSpark.localScale = Vector3.one * pulse;
+            float palmLen = rig.ArmRig.CurrentPalmLength;
+            float scale;
+            Color sparkColor;
+            if (_isPinchDragging)
+            {
+                scale = palmLen * (0.42f + 0.06f * Mathf.Sin(Time.unscaledTime * 16f));
+                sparkColor = HdrArmedSparkColor;
+            }
+            else if (_isCutArmed)
+            {
+                scale = palmLen * (0.48f + 0.10f * Mathf.Sin(Time.unscaledTime * 14f));
+                sparkColor = HdrArmedSparkColor;
+            }
+            else
+            {
+                float charge = Mathf.Clamp01(_pointHoldTimer / Mathf.Max(0.01f, pointArmHoldSeconds));
+                scale = palmLen * (0.24f + 0.08f * charge);
+                sparkColor = HdrBladeColor;
+            }
+
+            rig.ArmRig.FingerSpark.localScale = Vector3.one * scale;
+            if (rig.ArmRig.FingerSparkRenderer != null)
+            {
+                _vfxMpb.Clear();
+                _vfxMpb.SetColor(BaseColorId, sparkColor);
+                rig.ArmRig.FingerSparkRenderer.SetPropertyBlock(_vfxMpb);
+            }
+        }
+
+        private void UpdateRigFingerSpark(VisualHandRig rig, bool active, bool pinchMidpoint)
+        {
+            if (rig.ArmRig == null || rig.ArmRig.FingerSpark == null) return;
+
+            rig.ArmRig.FingerSpark.gameObject.SetActive(active);
+            if (!active) return;
+
+            rig.ArmRig.FingerSpark.position = pinchMidpoint
+                ? (rig.ArmRig.GetRenderJoint(4) + rig.ArmRig.GetRenderJoint(8)) * 0.5f
+                : rig.ArmRig.GetRenderJoint(8);
+
+            float palmLen = rig.ArmRig.CurrentPalmLength;
+            float pulse = pinchMidpoint
+                ? palmLen * 0.34f
+                : palmLen * (0.26f + 0.05f * Mathf.Sin(Time.unscaledTime * 9f));
+            rig.ArmRig.FingerSpark.localScale = Vector3.one * pulse;
+            if (rig.ArmRig.FingerSparkRenderer != null)
+            {
+                _vfxMpb.Clear();
+                _vfxMpb.SetColor(BaseColorId, HdrBladeColor);
+                rig.ArmRig.FingerSparkRenderer.SetPropertyBlock(_vfxMpb);
+            }
         }
 
         private string ResolveDebouncedGesture(VisualHandRig rig, string rawGesture, bool isNewPacket)
@@ -1010,38 +1126,6 @@ namespace HandMagicTest
                 0.5f + ((1f - ny) - 0.5f) * 1.15f);
         }
 
-        private void ApplyHandVisualState(VisualHandRig rig, Color color, float visibility)
-        {
-            float clampedVis = Mathf.Clamp01(visibility);
-            Color faded = new Color(color.r, color.g, color.b, clampedVis);
-
-            rig.JointMat.color = faded;
-            if (rig.JointMat.HasProperty("_BaseColor")) rig.JointMat.SetColor("_BaseColor", faded);
-            if (rig.JointMat.HasProperty("_EmissionColor")) rig.JointMat.SetColor("_EmissionColor", color * (1.6f * clampedVis));
-
-            rig.BoneMat.color = faded;
-            if (rig.BoneMat.HasProperty("_BaseColor")) rig.BoneMat.SetColor("_BaseColor", faded);
-            if (rig.BoneMat.HasProperty("_EmissionColor")) rig.BoneMat.SetColor("_EmissionColor", color * (0.9f * clampedVis));
-
-            float scaleFactor = Mathf.Lerp(0.65f, 1f, clampedVis);
-            for (int i = 0; i < 21; i++)
-            {
-                if (rig.Joints[i] != null)
-                {
-                    rig.Joints[i].localScale = Vector3.one * (rig.JointBaseScales[i] * scaleFactor);
-                }
-            }
-
-            float boneThickness = 0.036f * scaleFactor;
-            for (int i = 0; i < HandConnections.Length; i++)
-            {
-                if (rig.Bones[i] != null)
-                {
-                    rig.Bones[i].localScale = new Vector3(boneThickness, rig.BoneLengths[i] * 0.5f, boneThickness);
-                }
-            }
-        }
-
         private void UpdateLinePreview(Vector2 vpA, Vector2 vpB)
         {
             if (_cam == null) return;
@@ -1069,6 +1153,7 @@ namespace HandMagicTest
 
             var cutPlane = new Plane(planeNormal, camPos);
             SpawnImpactVfx(startVp, endVp);
+            _handRigs[_primaryRigIndex]?.ArmRig?.TriggerCutRecoil(worldSlashDir, _cam, recoilDuration, recoilKickDistance);
 
             _sliceCandidateBuffer.Clear();
             _sliceCandidateBuffer.AddRange(SliceableObject.ActiveInstances);
@@ -1295,7 +1380,7 @@ namespace HandMagicTest
             if (_shakeTimer > 0f)
             {
                 _shakeTimer -= unscaledDt;
-                _cam.transform.position = _camBaseLocalPos + Random.insideUnitSphere * 0.12f;
+                _cam.transform.position = _camBaseLocalPos + Random.insideUnitSphere * 0.06f;
             }
             else
             {
@@ -1400,23 +1485,45 @@ namespace HandMagicTest
                     ? "<color=#fbbf24><b>WebSocket Acik - Veri Bekleniyor</b></color>"
                     : "<color=#fbbf24><b>Baglanti Bekleniyor (UDP:8766 / HTTP:8765)</b></color>");
 
+            string statusWithArm = _isCutArmed
+                ? $"{_lastStatusText} <color=#facc15>[ARMED]</color>"
+                : _lastStatusText;
+
             string latencyStr = _hasReceivedAnyPacket ? $"{_lastPacketLatencyMs:0.0} ms" : "-- ms";
             string topText =
                 $"{connStatus}\n" +
                 $"FPS: <b>{_trackerFps:0}</b>   |   El: <b>{_detectedHandCount}/2</b>   |   Gecikme: <b>{latencyStr}</b>\n" +
-                $"Jest: <b>{_lastStatusText}</b>   |   Kesilen Parca: <b>{_sliceCount}</b>";
+                $"Jest: <b>{statusWithArm}</b>   |   Kesilen Parca: <b>{_sliceCount}</b>";
 
             GUI.Box(new Rect(16, 16, 540, 84), topText, boxStyle);
 
-            string promptText = _flowState switch
+            string promptText;
+            Color promptColor;
+            if (_isPinchDragging || _flowState == HandFlowState.PinchDragging)
             {
-                HandFlowState.None => "Elini kaldır",
-                HandFlowState.HandDetected => "İşaret et",
-                HandFlowState.PointReady => "Sıkıştır ve sürükle",
-                HandFlowState.PinchDragging => "Bırak ve kes",
-                HandFlowState.ReleaseCut => "Kesildi!",
-                _ => "Elini kaldır"
-            };
+                promptText = "Kesmek için bırak";
+                promptColor = PinchColor;
+            }
+            else if (_flowState == HandFlowState.ReleaseCut)
+            {
+                promptText = "Kesildi!";
+                promptColor = GoldColor;
+            }
+            else if (_flowState == HandFlowState.None)
+            {
+                promptText = "Elini kameraya göster";
+                promptColor = Color.white;
+            }
+            else if (_isCutArmed)
+            {
+                promptText = "Başparmak + işaret parmağını birleştirip sürükle";
+                promptColor = GoldColor;
+            }
+            else
+            {
+                promptText = "Kesmek için işaret parmağını kaldır";
+                promptColor = Color.white;
+            }
 
             GUIStyle promptShadowStyle = new GUIStyle(GUI.skin.label)
             {
@@ -1427,20 +1534,21 @@ namespace HandMagicTest
             };
             GUIStyle promptStyle = new GUIStyle(promptShadowStyle)
             {
-                normal = { textColor = _flowState == HandFlowState.PinchDragging ? PinchColor : Color.white }
+                normal = { textColor = promptColor }
             };
 
-            Rect promptRect = new Rect(Screen.width * 0.5f - 220f, 22f, 440f, 46f);
+            float promptWidth = Mathf.Min(Screen.width - 40f, 860f);
+            Rect promptRect = new Rect((Screen.width - promptWidth) * 0.5f, 108f, promptWidth, 46f);
             Rect shadowRect = new Rect(promptRect.x + 2f, promptRect.y + 2f, promptRect.width, promptRect.height);
             GUI.Label(shadowRect, promptText, promptShadowStyle);
             GUI.Label(promptRect, promptText, promptStyle);
 
             string guide =
                 "<b>Kontroller:</b>\n" +
-                "• <b>PINCH + Sürükle + Bırak:</b> Objeleri ikiye kes   |   <b>FIST:</b> Çek   |   <b>OPEN:</b> Patlat\n" +
-                "• <b>Mouse Sürükle:</b> Yedek kesme   |   <b>R Tuşu:</b> Sahneyi sıfırla";
+                "• <b>POINT (0.15s) → PINCH + Sürükle + Bırak:</b> Objeleri ikiye kes   |   <b>FIST:</b> Çek   |   <b>OPEN:</b> Patlat\n" +
+                "• <b>WASD + Sağ Tık / Ok Tuşları:</b> Yürü & Bak   |   <b>Mouse Sol Sürükle:</b> Yedek kesme   |   <b>R:</b> Sıfırla";
 
-            GUI.Box(new Rect(16, Screen.height - 92, 575, 76), guide, boxStyle);
+            GUI.Box(new Rect(16, Screen.height - 92, 740, 76), guide, boxStyle);
         }
     }
 }
